@@ -1,0 +1,5 @@
+-std=gnu99
+-Wall
+-Wno-unused-function
+-xc
+-I.

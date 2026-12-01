@@ -1,4 +1,5 @@
 /* edit.c - basic editing */
+#include "emc.h"
 #include <string.h>
 
 static void del(void) { ed_delete(1); }

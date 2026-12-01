@@ -1,4 +1,5 @@
 /* eval.c - M-x named commands, M-: eval C, C-x C-e eval line, C-x C-l load */
+#include "emc.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -18,7 +19,7 @@ static void list_commands(void)
 static void execute(void)
 {
     char b[64];
-    if (!ed_prompt("M-x ", b, sizeof b)) return;
+    if (!ed_prompt_c("M-x ", b, sizeof b, ed_gen_commands)) return;
     if (!b[0]) { list_commands(); return; }
     if (!ed_call(b)) ed_msg("unknown command (M-x RET lists commands)");
 }
@@ -34,7 +35,7 @@ static void eval_line(void) { ed_eval(ed_line(ed_y())); }
 static void load(void)
 {
     char b[256];
-    if (ed_prompt("load script: ", b, sizeof b) && b[0]) ed_load(b);
+    if (ed_prompt_c("load script: ", b, sizeof b, ed_gen_files) && b[0]) ed_load(b);
 }
 
 void init(void)

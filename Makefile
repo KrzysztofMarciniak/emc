@@ -14,11 +14,14 @@ emc: main.c
 install: emc
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(SHARE)
 	install -m 755 emc $(DESTDIR)$(BINDIR)/emc
-	install -m 644 scripts/*.c $(DESTDIR)$(SHARE)/
+	install -m 644 scripts/*.c scripts/emc.h $(DESTDIR)$(SHARE)/
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/emc
 	rm -rf $(DESTDIR)$(SHARE)
+
+check: emc
+	for f in scripts/*.c; do $(CC) -std=gnu99 -Wall -Wno-unused-function -fsyntax-only -Iscripts $$f || exit 1; done
 
 clean:
 	rm -f emc
@@ -26,4 +29,4 @@ clean:
 dist:
 	cd .. && tar czf emc-$(VERSION).tar.gz emc-$(VERSION)
 
-.PHONY: install uninstall clean dist
+.PHONY: install uninstall check clean dist

@@ -1,4 +1,5 @@
 /* movement.c - cursor movement */
+#include "emc.h"
 #include <string.h>
 #include <ctype.h>
 

@@ -1,4 +1,5 @@
 /* buffer.c - switch, kill, list buffers.  C-x b  C-x k  C-x C-b */
+#include "emc.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -14,7 +15,7 @@ static void switch_cmd(void)
     const char *p = ed_buf_prev();
 
     snprintf(pr, sizeof pr, "switch to buffer (default %s): ", p[0] ? p : "none");
-    if (!ed_prompt(pr, b, sizeof b)) return;
+    if (!ed_prompt_c(pr, b, sizeof b, ed_gen_buffers)) return;
     if (!b[0]) {
         if (!p[0]) return;
         snprintf(b, sizeof b, "%s", p);
@@ -27,7 +28,7 @@ static void kill_cmd(void)
     char b[64];
     int i, mod = 0;
 
-    if (!ed_prompt("kill buffer (default current): ", b, sizeof b)) return;
+    if (!ed_prompt_c("kill buffer (default current): ", b, sizeof b, ed_gen_buffers)) return;
     if (!b[0]) snprintf(b, sizeof b, "%s", ed_buf_cur());
     if (!ed_buf_exists(b)) { ed_msg("no such buffer"); return; }
     for (i = 0; i < ed_buf_count(); i++)

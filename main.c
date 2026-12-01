@@ -8,6 +8,9 @@
 #include <signal.h>
 #include <unistd.h>
 #include <termios.h>
+#include <dirent.h>
+#include <poll.h>
+#include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <libtcc.h>
 
@@ -29,9 +32,20 @@ typedef struct { int key; void (*fn)(void); } Bind;
 typedef struct { int key, base; } Prefix;
 typedef struct { char name[64], fname[256]; Row *rows; int nrows, cx, cy, roff, coff, dirty; } Buffer;
 typedef struct { char name[48]; void (*fn)(void); } Cmd;
+typedef struct { int buf, tag, y, x0, x1; char sgr[16]; } Span;
+typedef struct { int fd; void (*fn)(int); } Watch;
+typedef struct Node Node;
+struct Node { Node *a, *b, *par; int vert, win, y, x, h, w; };
+typedef struct { int used, buf, cx, cy, roff, coff; Node *node; } Win;
+typedef struct { unsigned char ch; short sp; } Cell;
+typedef struct { char buf[64]; int key; void (*fn)(void); } BBind;
 
 #define MAXBUF 64
 #define MAXCMD 512
+#define MAXCAND 256
+#define MAXSPAN 4096
+#define MAXWIN 16
+#define MAXBB 64
 
 static Row *rows;
 static int nrows, cx, cy, roff, coff, sr = 24, sc = 80;
@@ -48,6 +62,24 @@ static Cmd cmds[MAXCMD];
 static int ncmds;
 static struct termios orig;
 static int raw_flag;
+static char hint[512];
+static char cand[MAXCAND][256];
+static int ncand;
+static const char *ctext;
+static Span *spans;
+static int nspans, capspans, modcount, need_redraw;
+static Watch watches[8];
+static void (*idles[8])(void);
+static int nwatch, nidle;
+static Win wins[MAXWIN];
+static Node *root;
+static int nwins, curwin, curth = 22;
+static Cell *grid;
+static int gcap;
+static BBind bbinds[MAXBB];
+static int nbb;
+
+static void refresh(void);
 
 /* ---------- util ---------- */
 
@@ -99,6 +131,7 @@ static void setmsg(const char *s)
 {
     strncpy(msg, s, sizeof msg - 1);
     msg[sizeof msg - 1] = 0;
+    need_redraw = 1;
 }
 
 static char *read_all(const char *path)
@@ -143,6 +176,8 @@ static void insert_char(int c)
     r->n++;
     cx++;
     dirty = 1;
+    modcount++;
+    need_redraw = 1;
 }
 
 static void insert_nl(void)
@@ -155,6 +190,8 @@ static void insert_nl(void)
     cy++;
     cx = 0;
     dirty = 1;
+    modcount++;
+    need_redraw = 1;
 }
 
 static void del_char(void)
@@ -165,6 +202,8 @@ static void del_char(void)
         memmove(r->s + cx, r->s + cx + 1, (size_t)(r->n - cx));
         r->n--;
         dirty = 1;
+    modcount++;
+    need_redraw = 1;
     } else if (cy < nrows - 1) {
         q = &rows[cy + 1];
         r->s = (char *)xrealloc(r->s, (size_t)(r->n + q->n + 1));
@@ -172,6 +211,8 @@ static void del_char(void)
         r->n += q->n;
         row_free(cy + 1);
         dirty = 1;
+    modcount++;
+    need_redraw = 1;
     }
 }
 
@@ -259,10 +300,40 @@ static int rdt(void)
     return r == 1 ? (int)c : -1;
 }
 
+/* one event round: waits <=100ms on stdin + watched fds. returns a key,
+ * or -1 after servicing watchers / idle hooks (never while prompting). */
+static int pump(void)
+{
+    struct pollfd p[9];
+    int fds[8], i, k, n, c, nw = nwatch;
+
+    p[0].fd = 0; p[0].events = POLLIN; p[0].revents = 0;
+    for (i = 0; i < nw; i++) {
+        fds[i] = watches[i].fd;
+        p[i + 1].fd = fds[i]; p[i + 1].events = POLLIN; p[i + 1].revents = 0;
+    }
+    n = poll(p, (nfds_t)(nw + 1), 100);
+    if (!prompting && n > 0) {
+        for (i = 0; i < nw; i++) {
+            if (!(p[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            for (k = 0; k < nwatch; k++)
+                if (watches[k].fd == fds[i]) { watches[k].fn(fds[i]); break; }
+        }
+    }
+    if (n > 0 && (p[0].revents & (POLLIN | POLLHUP))) {
+        c = rdt();
+        if (c >= 0) return c;
+    }
+    if (!prompting && n == 0)
+        for (i = 0; i < nidle; i++) idles[i]();
+    if (!prompting && need_redraw) refresh();
+    return -1;
+}
+
 static int rd(void)
 {
     int c;
-    while ((c = rdt()) < 0)
+    while ((c = pump()) < 0)
         ;
     return c;
 }
@@ -320,104 +391,210 @@ static int rx_of(Row *r, int x)
     return rx;
 }
 
+/* ---------- windows ---------- */
+
+static Node *node_new(Node *par, int win)
+{
+    Node *n = (Node *)xrealloc(NULL, sizeof *n);
+    memset(n, 0, sizeof *n);
+    n->par = par;
+    n->win = win;
+    return n;
+}
+
+static void win_init(void)
+{
+    if (root) return;
+    memset(wins, 0, sizeof wins);
+    root = node_new(NULL, 0);
+    wins[0].used = 1;
+    wins[0].buf = curbuf;
+    wins[0].node = root;
+    nwins = 1;
+    curwin = 0;
+}
+
+static void layout(Node *n, int y, int x, int h, int w)
+{
+    int h1, w1;
+    n->y = y; n->x = x; n->h = h; n->w = w;
+    if (n->win >= 0) return;
+    if (!n->vert) {
+        h1 = h / 2;
+        layout(n->a, y, x, h1, w);
+        layout(n->b, y + h1, x, h - h1, w);
+    } else {
+        w1 = (w - 1) / 2;
+        layout(n->a, y, x, h, w1);
+        layout(n->b, y, x + w1 + 1, h, w - w1 - 1);
+    }
+}
+
+static void leaves(Node *n, int *out, int *cnt)
+{
+    if (n->win >= 0) { out[(*cnt)++] = n->win; return; }
+    leaves(n->a, out, cnt);
+    leaves(n->b, out, cnt);
+}
+
+static void win_activate(int w)
+{
+    Win *W;
+    if (w < 0 || w >= MAXWIN || !wins[w].used) return;
+    wins[curwin].cx = cx; wins[curwin].cy = cy;
+    wins[curwin].roff = roff; wins[curwin].coff = coff;
+    wins[curwin].buf = curbuf;
+    if (w == curwin) return;
+    buf_save();
+    W = &wins[w];
+    curwin = w;
+    if (W->buf != curbuf) { prevbuf = curbuf; buf_load(W->buf); }
+    cy = W->cy; cx = W->cx; roff = W->roff; coff = W->coff;
+    if (cy >= nrows) cy = nrows - 1;
+    if (cy < 0) cy = 0;
+    if (cx > rows[cy].n) cx = rows[cy].n;
+    need_redraw = 1;
+}
+
+static void put_cell(int y, int x, int ch, int sp)
+{
+    if (y < 0 || y >= sr - 1 || x < 0 || x >= sc) return;
+    grid[y * sc + x].ch = (unsigned char)ch;
+    grid[y * sc + x].sp = (short)sp;
+}
+
+static void render_win(int w, int *crow, int *ccol)
+{
+    Win *W = &wins[w];
+    Node *n = W->node;
+    Buffer *B = bufs[W->buf];
+    int active = (w == curwin);
+    int th = n->h - 1, ww = n->w, y, j, col, k, sp, nrs, rs[32], i, rx;
+    int *pcy, *pcx, *proff, *pcoff;
+    unsigned char ch;
+    char tmp[600];
+    int len;
+
+    if (th < 1) th = 1;
+    pcy = active ? &cy : &W->cy;
+    pcx = active ? &cx : &W->cx;
+    proff = active ? &roff : &W->roff;
+    pcoff = active ? &coff : &W->coff;
+    if (*pcy >= B->nrows) *pcy = B->nrows - 1;
+    if (*pcy < 0) *pcy = 0;
+    if (*pcx > B->rows[*pcy].n) *pcx = B->rows[*pcy].n;
+    rx = rx_of(&B->rows[*pcy], *pcx);
+    if (*pcy < *proff) *proff = *pcy;
+    if (*pcy >= *proff + th) *proff = *pcy - th + 1;
+    if (*proff < 0) *proff = 0;
+    if (rx < *pcoff) *pcoff = rx;
+    if (rx >= *pcoff + ww) *pcoff = rx - ww + 1;
+    if (active) curth = th;
+
+    for (y = 0; y < th; y++) {
+        i = *proff + y;
+        if (i >= B->nrows) { put_cell(n->y + y, n->x, '~', -1); continue; }
+        for (k = 0, nrs = 0; k < nspans && nrs < 32; k++)
+            if (spans[k].buf == W->buf && spans[k].y == i) rs[nrs++] = k;
+        col = 0;
+        for (j = 0; j < B->rows[i].n; j++) {
+            ch = (unsigned char)B->rows[i].s[j];
+            sp = -1;
+            for (k = 0; k < nrs; k++)
+                if (j >= spans[rs[k]].x0 && j < spans[rs[k]].x1) { sp = rs[k]; break; }
+            if (ch == '\t') {
+                do {
+                    if (col >= *pcoff && col < *pcoff + ww)
+                        put_cell(n->y + y, n->x + col - *pcoff, ' ', sp);
+                    col++;
+                } while (col % 8);
+            } else {
+                if (col >= *pcoff && col < *pcoff + ww)
+                    put_cell(n->y + y, n->x + col - *pcoff,
+                             (ch < 32 || ch == 127) ? '?' : ch, sp);
+                col++;
+            }
+        }
+    }
+    len = snprintf(tmp, sizeof tmp, " -- %s%s  (%d,%d)  %d lines",
+                   B->name, B->dirty ? " *" : "", *pcy + 1, *pcx + 1, B->nrows);
+    if (active && prompting && hint[0])
+        len = snprintf(tmp, sizeof tmp, " %s", hint);
+    if (len > (int)sizeof tmp - 1) len = (int)sizeof tmp - 1;
+    for (j = 0; j < ww; j++)
+        put_cell(n->y + th, n->x + j, j < len ? tmp[j] : ' ', active ? -2 : -3);
+    if (active) {
+        *crow = n->y + (*pcy - *proff);
+        *ccol = n->x + (rx - *pcoff);
+    }
+}
+
+static void draw_seps(Node *n)
+{
+    int y;
+    if (n->win >= 0) return;
+    if (n->vert)
+        for (y = n->y; y < n->y + n->h; y++)
+            put_cell(y, n->a->x + n->a->w, '|', -2);
+    draw_seps(n->a);
+    draw_seps(n->b);
+}
+
 static void refresh(void)
 {
     struct winsize w;
-    int y, i, j, col, th, rx, n, crow, ccol;
-    unsigned char ch;
+    int y, x, n, crow = 0, ccol = 0, cur, sp, i;
     char tmp[600];
-    Row *r;
     Buf *a = &scr;
 
+    need_redraw = 0;
     if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row > 3 && w.ws_col > 0) {
         sr = w.ws_row; sc = w.ws_col;
     } else {
         sr = 24; sc = 80;
     }
-    th = sr - 2;
-    rx = rx_of(&rows[cy], cx);
-    if (cy < roff) roff = cy;
-    if (cy >= roff + th) roff = cy - th + 1;
-    if (roff < 0) roff = 0;
-    if (rx < coff) coff = rx;
-    if (rx >= coff + sc) coff = rx - sc + 1;
+    win_init();
+    buf_save();
+    if (sr * sc > gcap) {
+        gcap = sr * sc;
+        grid = (Cell *)xrealloc(grid, sizeof(Cell) * (size_t)gcap);
+    }
+    for (i = 0; i < sr * sc; i++) { grid[i].ch = ' '; grid[i].sp = -1; }
+    layout(root, 0, 0, sr - 1, sc);
+    for (i = 0; i < MAXWIN; i++)
+        if (wins[i].used) render_win(i, &crow, &ccol);
+    draw_seps(root);
 
     a->n = 0;
     bs(a, "\x1b[?25l\x1b[H");
-    for (y = 0; y < th; y++) {
-        i = roff + y;
-        if (i < nrows) {
-            r = &rows[i];
-            col = 0;
-            for (j = 0; j < r->n; j++) {
-                ch = (unsigned char)r->s[j];
-                if (ch == '\t') {
-                    do {
-                        if (col >= coff && col < coff + sc) bc(a, ' ');
-                        col++;
-                    } while (col % 8);
-                } else {
-                    if (col >= coff && col < coff + sc)
-                        bc(a, (ch < 32 || ch == 127) ? '?' : ch);
-                    col++;
-                }
+    for (y = 0; y < sr - 1; y++) {
+        cur = -1;
+        for (x = 0; x < sc; x++) {
+            sp = grid[y * sc + x].sp;
+            if (sp != cur) {
+                bs(a, "\x1b[m");
+                if (sp == -2) bs(a, "\x1b[7m");
+                else if (sp == -3) bs(a, "\x1b[7;2m");
+                else if (sp >= 0 && sp < nspans) { bs(a, "\x1b["); bs(a, spans[sp].sgr); bs(a, "m"); }
+                cur = sp;
             }
-        } else {
-            bs(a, "~");
+            bc(a, grid[y * sc + x].ch);
         }
-        bs(a, "\x1b[K\r\n");
+        bs(a, "\x1b[m\r\n");
     }
-    n = snprintf(tmp, sizeof tmp, " -- %s%s  (%d,%d)  %d lines",
-                 bufs[curbuf]->name, dirty ? " *" : "",
-                 cy + 1, cx + 1, nrows);
-    if (n > (int)sizeof tmp - 1) n = (int)sizeof tmp - 1;
-    if (n > sc) n = sc;
-    bs(a, "\x1b[7m");
-    bput(a, tmp, n);
-    for (; n < sc; n++) bc(a, ' ');
-    bs(a, "\x1b[m\r\n");
     n = (int)strlen(msg);
     if (n > sc) n = sc;
     bput(a, msg, n);
     bs(a, "\x1b[K");
-    if (prompting) {
-        crow = sr;
-        ccol = n + 1;
-    } else {
-        crow = cy - roff + 1;
-        ccol = rx - coff + 1;
-    }
-    sprintf(tmp, "\x1b[%d;%dH\x1b[?25h", crow, ccol);
+    if (prompting) { crow = sr - 1; ccol = n; }
+    sprintf(tmp, "\x1b[%d;%dH\x1b[?25h", crow + 1, ccol + 1);
     bs(a, tmp);
     write(1, a->b, (size_t)a->n);
 }
 
 /* ---------- JIT ---------- */
 
-static const char *hdr =
-    "#define C(k) ((k)&31)\n"
-    "#define M(k) (256+(k))\n"
-    "#define CX(k) (1000+(k))\n"
-    "int ed_x(void);int ed_y(void);int ed_lines(void);int ed_rows(void);\n"
-    "const char *ed_line(int y);\n"
-    "const char *ed_file(void);void ed_setfile(const char *f);\n"
-    "void ed_goto(int y,int x);void ed_insert(const char *s);\n"
-    "void ed_delete(int n);void ed_clear(void);\n"
-    "int ed_modified(void);void ed_set_modified(int m);void ed_recenter(void);\n"
-    "void ed_msg(const char *s);\n"
-    "int ed_prompt(const char *p,char *buf,int n);\n"
-    "void ed_bind(int key,void (*fn)(void));\n"
-    "void ed_prefix(int key,int base);int ed_prevkey(void);\n"
-    "int ed_load(const char *name);int ed_eval(const char *code);\n"
-    "int ed_argc(void);const char *ed_argv(int i);void ed_quit(void);\n"
-    "int ed_buf_switch(const char *n);int ed_buf_exists(const char *n);\n"
-    "int ed_buf_kill(const char *n);int ed_buf_count(void);\n"
-    "const char *ed_buf_name(int i);const char *ed_buf_file(int i);\n"
-    "int ed_buf_modified(int i);\n"
-    "const char *ed_buf_cur(void);const char *ed_buf_prev(void);\n"
-    "void ed_defun(const char *name,void (*fn)(void));int ed_call(const char *name);\n"
-    "int ed_cmd_count(void);const char *ed_cmd_name(int i);\n"
-    "#line 1\n";
+static const char *hdr = "#include \"emc.h\"\n#line 1\n";
 
 static void errf(void *o, const char *m)
 {
@@ -434,14 +611,14 @@ int ed_eval(const char *code);
 int ed_x(void) { return cx; }
 int ed_y(void) { return cy; }
 int ed_lines(void) { return nrows; }
-int ed_rows(void) { return sr - 2; }
+int ed_rows(void) { return curth; }
 const char *ed_line(int y) { return (y >= 0 && y < nrows) ? rows[y].s : ""; }
 const char *ed_file(void) { return fname; }
 void ed_setfile(const char *f) { strncpy(fname, f, sizeof fname - 1); fname[sizeof fname - 1] = 0; }
 void ed_msg(const char *s) { setmsg(s); }
 int ed_modified(void) { return dirty; }
 void ed_set_modified(int m) { dirty = m; }
-void ed_recenter(void) { roff = cy - (sr - 2) / 2; if (roff < 0) roff = 0; }
+void ed_recenter(void) { roff = cy - curth / 2; if (roff < 0) roff = 0; need_redraw = 1; }
 int ed_prevkey(void) { return prevkey; }
 int ed_argc(void) { return targc; }
 const char *ed_argv(int i) { return (i >= 0 && i < targc) ? targv[i] : ""; }
@@ -459,6 +636,7 @@ void ed_goto(int y, int x)
 {
     if (y < 0) y = 0;
     if (y >= nrows) y = nrows - 1;
+    need_redraw = 1;
     cy = y;
     if (x < 0) x = 0;
     if (x > rows[cy].n) x = rows[cy].n;
@@ -476,6 +654,8 @@ void ed_clear(void)
     row_insert(0, "", 0);
     cx = cy = roff = coff = 0;
     dirty = 0;
+    modcount++;
+    need_redraw = 1;
 }
 
 void ed_bind(int key, void (*fn)(void))
@@ -510,6 +690,8 @@ int ed_buf_switch(const char *name)
     buf_save();
     prevbuf = curbuf;
     buf_load(i);
+    if (root) wins[curwin].buf = curbuf;
+    need_redraw = 1;
     return 1;
 }
 
@@ -548,6 +730,18 @@ int ed_buf_kill(const char *name)
     memmove(&bufs[i], &bufs[i + 1], sizeof(Buffer *) * (size_t)(nbufs - i - 1));
     nbufs--;
     if (curbuf > i) curbuf--;
+    for (j = 0, t = 0; j < nspans; j++) {
+        if (spans[j].buf == i) continue;
+        spans[t] = spans[j];
+        if (spans[t].buf > i) spans[t].buf--;
+        t++;
+    }
+    nspans = t;
+    for (j = 0; j < MAXWIN; j++) {
+        if (!wins[j].used) continue;
+        if (wins[j].buf == i) { wins[j].buf = curbuf; wins[j].cx = wins[j].cy = wins[j].roff = wins[j].coff = 0; }
+        else if (wins[j].buf > i) wins[j].buf--;
+    }
     if (prevbuf == i) prevbuf = -1;
     else if (prevbuf > i) prevbuf--;
     return 1;
@@ -576,15 +770,467 @@ int ed_call(const char *name)
 int ed_cmd_count(void) { return ncmds; }
 const char *ed_cmd_name(int i) { return (i >= 0 && i < ncmds) ? cmds[i].name : ""; }
 
-int ed_prompt(const char *p, char *buf, int size)
+
+/* ---------- window API ---------- */
+
+int ed_win_count(void) { win_init(); return nwins; }
+
+int ed_split(int vertical)
+{
+    Node *n, *na, *nb;
+    int k;
+    win_init();
+    layout(root, 0, 0, sr - 1, sc);     /* sizes may be stale between redraws */
+    n = wins[curwin].node;
+    if (vertical ? n->w < 21 : n->h < 6) { setmsg("window too small"); return 0; }
+    for (k = 0; k < MAXWIN && wins[k].used; k++)
+        ;
+    if (k == MAXWIN) { setmsg("too many windows"); return 0; }
+    wins[curwin].cx = cx; wins[curwin].cy = cy;
+    wins[curwin].roff = roff; wins[curwin].coff = coff; wins[curwin].buf = curbuf;
+    wins[k] = wins[curwin];
+    na = node_new(n, curwin);
+    nb = node_new(n, k);
+    n->a = na; n->b = nb; n->win = -1; n->vert = vertical;
+    wins[curwin].node = na;
+    wins[k].node = nb;
+    nwins++;
+    need_redraw = 1;
+    return 1;
+}
+
+void ed_win_next(void)
+{
+    int o[MAXWIN], c = 0, i;
+    win_init();
+    leaves(root, o, &c);
+    for (i = 0; i < c && o[i] != curwin; i++)
+        ;
+    win_activate(o[(i + 1) % c]);
+}
+
+int ed_win_close(void)
+{
+    Node *leaf, *par, *sib;
+    int o[MAXWIN], c = 0, dead;
+    win_init();
+    if (nwins < 2) { setmsg("only one window"); return 0; }
+    leaf = wins[curwin].node;
+    par = leaf->par;
+    sib = (par->a == leaf) ? par->b : par->a;
+    dead = curwin;
+    if (sib->win >= 0) {
+        par->win = sib->win; par->a = par->b = NULL;
+        wins[par->win].node = par;
+    } else {
+        par->win = -1; par->vert = sib->vert;
+        par->a = sib->a; par->b = sib->b;
+        par->a->par = par; par->b->par = par;
+    }
+    free(sib);
+    free(leaf);
+    wins[dead].used = 0;
+    nwins--;
+    leaves(par, o, &c);
+    curwin = o[0];
+    {   /* load the new active window (its buffer may differ) */
+        Win *W = &wins[curwin];
+        buf_save();
+        if (W->buf != curbuf) { prevbuf = curbuf; buf_load(W->buf); }
+        cy = W->cy; cx = W->cx; roff = W->roff; coff = W->coff;
+        if (cy >= nrows) cy = nrows - 1;
+        if (cx > rows[cy].n) cx = rows[cy].n;
+    }
+    need_redraw = 1;
+    return 1;
+}
+
+static void node_free(Node *n)
+{
+    if (!n) return;
+    node_free(n->a);
+    node_free(n->b);
+    free(n);
+}
+
+void ed_win_only(void)
+{
+    int i;
+    win_init();
+    wins[curwin].cx = cx; wins[curwin].cy = cy;
+    wins[curwin].roff = roff; wins[curwin].coff = coff;
+    node_free(root);
+    root = node_new(NULL, curwin);
+    for (i = 0; i < MAXWIN; i++)
+        if (i != curwin) wins[i].used = 0;
+    wins[curwin].node = root;
+    nwins = 1;
+    need_redraw = 1;
+}
+
+/* show a buffer in another window (splitting if needed); focus stays */
+void ed_show(const char *name)
+{
+    int i = buf_new(name), k;
+    if (i < 0) return;
+    win_init();
+    if (nwins < 2 && !ed_split(0)) return;
+    for (k = 0; k < MAXWIN; k++)
+        if (wins[k].used && k != curwin) break;
+    wins[k].buf = i;
+    wins[k].cx = wins[k].cy = wins[k].roff = wins[k].coff = 0;
+    need_redraw = 1;
+}
+
+/* ---------- text / buffer API for scripts ---------- */
+
+int ed_modcount(void) { return modcount; }
+int ed_line_len(int y) { return (y >= 0 && y < nrows) ? rows[y].n : 0; }
+
+static void clamp_pos(int *y, int *x)
+{
+    if (*y < 0) { *y = 0; *x = 0; }
+    if (*y >= nrows) { *y = nrows - 1; *x = rows[*y].n; }
+    if (*x < 0) *x = 0;
+    if (*x > rows[*y].n) *x = rows[*y].n;
+}
+
+static void order_pos(int *y0, int *x0, int *y1, int *x1)
+{
+    int t;
+    clamp_pos(y0, x0);
+    clamp_pos(y1, x1);
+    if (*y1 < *y0 || (*y1 == *y0 && *x1 < *x0)) {
+        t = *y0; *y0 = *y1; *y1 = t;
+        t = *x0; *x0 = *x1; *x1 = t;
+    }
+}
+
+char *ed_text(void)
+{
+    Buf b;
+    int y;
+    b.b = NULL; b.n = 0; b.cap = 0;
+    for (y = 0; y < nrows; y++) {
+        bput(&b, rows[y].s, rows[y].n);
+        bc(&b, '\n');
+    }
+    bc(&b, 0);
+    return b.b;
+}
+
+char *ed_range(int y0, int x0, int y1, int x1)
+{
+    Buf b;
+    int y, s0, e0;
+    order_pos(&y0, &x0, &y1, &x1);
+    b.b = NULL; b.n = 0; b.cap = 0;
+    for (y = y0; y <= y1; y++) {
+        s0 = (y == y0) ? x0 : 0;
+        e0 = (y == y1) ? x1 : rows[y].n;
+        if (e0 > s0) bput(&b, rows[y].s + s0, e0 - s0);
+        if (y < y1) bc(&b, '\n');
+    }
+    bc(&b, 0);
+    return b.b;
+}
+
+/* replace [y0,x0)..[y1,x1) with s; cursor ends after the inserted text */
+void ed_replace(int y0, int x0, int y1, int x1, const char *s)
+{
+    int n, y;
+    order_pos(&y0, &x0, &y1, &x1);
+    if (y0 == y1) n = x1 - x0;
+    else {
+        n = rows[y0].n - x0 + 1 + x1;
+        for (y = y0 + 1; y < y1; y++) n += rows[y].n + 1;
+    }
+    cy = y0; cx = x0;
+    while (n-- > 0) del_char();
+    ed_insert(s);
+}
+
+void ed_hl_add(int tag, int y, int x0, int x1, const char *sgr)
+{
+    Span *p;
+    if (x1 <= x0 || nspans >= MAXSPAN) return;
+    if (nspans == capspans) {
+        capspans = capspans ? capspans * 2 : 64;
+        spans = (Span *)xrealloc(spans, sizeof(Span) * (size_t)capspans);
+    }
+    p = &spans[nspans++];
+    p->buf = curbuf; p->tag = tag; p->y = y; p->x0 = x0; p->x1 = x1;
+    strncpy(p->sgr, sgr ? sgr : "7", sizeof p->sgr - 1);
+    p->sgr[sizeof p->sgr - 1] = 0;
+    need_redraw = 1;
+}
+
+void ed_hl_clear(int tag)
+{
+    int i, t = 0;
+    for (i = 0; i < nspans; i++) {
+        if (spans[i].buf == curbuf && (tag < 0 || spans[i].tag == tag)) continue;
+        spans[t++] = spans[i];
+    }
+    nspans = t;
+    need_redraw = 1;
+}
+
+void ed_watch(int fd, void (*fn)(int))
+{
+    int i;
+    for (i = 0; i < nwatch; i++)
+        if (watches[i].fd == fd) { watches[i].fn = fn; return; }
+    if (nwatch < 8) { watches[nwatch].fd = fd; watches[nwatch].fn = fn; nwatch++; }
+}
+
+void ed_unwatch(int fd)
+{
+    int i;
+    for (i = 0; i < nwatch; i++)
+        if (watches[i].fd == fd) {
+            memmove(&watches[i], &watches[i + 1], sizeof(Watch) * (size_t)(nwatch - i - 1));
+            nwatch--;
+            return;
+        }
+}
+
+void ed_idle(void (*fn)(void))
+{
+    int i;
+    for (i = 0; i < nidle; i++)
+        if (idles[i] == fn) return;
+    if (nidle < 8) idles[nidle++] = fn;
+}
+
+/* buffer-local key binding: only active while that buffer is current */
+void ed_bind_buf(const char *buf, int key, void (*fn)(void))
+{
+    int i;
+    for (i = 0; i < nbb; i++)
+        if (bbinds[i].key == key && !strcmp(bbinds[i].buf, buf)) { bbinds[i].fn = fn; return; }
+    if (nbb >= MAXBB) return;
+    strncpy(bbinds[nbb].buf, buf, sizeof bbinds[0].buf - 1);
+    bbinds[nbb].key = key;
+    bbinds[nbb].fn = fn;
+    nbb++;
+}
+
+/* append text to the end of any buffer (created if missing) without
+ * switching to it. views whose cursor sat at the end follow the output. */
+void ed_buf_append(const char *name, const char *text)
+{
+    int i = buf_new(name), c = curbuf, w, follow, od;
+    if (i < 0) return;
+    win_init();
+    buf_save();
+    buf_load(i);
+    od = dirty;
+    follow = (cy == nrows - 1 && cx == rows[cy].n);
+    {
+        int oy = cy, ox = cx;
+        for (w = 0; w < MAXWIN; w++)
+            if (wins[w].used && w != curwin && wins[w].buf == i &&
+                wins[w].cy >= nrows - 1)
+                wins[w].cy = 1 << 30;     /* snap to end below */
+        cy = nrows - 1;
+        cx = rows[cy].n;
+        ed_insert(text);
+        if (!follow) { cy = oy; cx = ox; }
+    }
+    dirty = od;
+    for (w = 0; w < MAXWIN; w++)
+        if (wins[w].used && w != curwin && wins[w].buf == i && wins[w].cy == (1 << 30)) {
+            wins[w].cy = nrows - 1;
+            wins[w].cx = rows[nrows - 1].n;
+        }
+    buf_save();
+    buf_load(c);
+    need_redraw = 1;
+}
+
+/* replace the whole content of a buffer (created if missing) */
+void ed_buf_set(const char *name, const char *text)
+{
+    int i = buf_new(name), c = curbuf, w;
+    if (i < 0) return;
+    win_init();
+    buf_save();
+    buf_load(i);
+    ed_clear();
+    ed_insert(text);
+    cx = cy = roff = coff = 0;
+    dirty = 0;
+    buf_save();
+    buf_load(c);
+    for (w = 0; w < MAXWIN; w++)
+        if (wins[w].used && w != curwin && wins[w].buf == i)
+            wins[w].cx = wins[w].cy = wins[w].roff = wins[w].coff = 0;
+    need_redraw = 1;
+}
+
+static int same_file(const char *a, const char *b)
+{
+    char ra[4096], rb[4096];
+    if (!strcmp(a, b)) return 1;
+    return realpath(a, ra) && realpath(b, rb) && !strcmp(ra, rb);
+}
+
+/* open a file in a buffer (reusing one that already has it) */
+int ed_find_file(const char *in)
+{
+    char full[512], name[64];
+    const char *f = in, *base, *h, *bf;
+    FILE *fp;
+    Buf b;
+    int c, i;
+
+    if (in[0] == '~' && (in[1] == '/' || !in[1]) && (h = getenv("HOME")) != NULL) {
+        snprintf(full, sizeof full, "%s%s", h, in + 1);
+        f = full;
+    }
+    for (i = 0; i < nbufs; i++) {
+        bf = (i == curbuf) ? fname : bufs[i]->fname;
+        if (bf[0] && same_file(bf, f)) { ed_buf_switch(bufs[i]->name); return 1; }
+    }
+    base = strrchr(f, '/');
+    base = base ? base + 1 : f;
+    snprintf(name, sizeof name, "%.60s", base);
+    for (i = 2; buf_find(name) >= 0; i++) snprintf(name, sizeof name, "%.50s<%d>", base, i);
+    if (!ed_buf_switch(name)) return 0;
+    ed_setfile(f);
+    fp = fopen(f, "rb");
+    if (!fp) { setmsg("(new file)"); return 0; }
+    b.b = NULL; b.n = 0; b.cap = 0;
+    while ((c = fgetc(fp)) != EOF)
+        if (c != '\r') bc(&b, c);
+    fclose(fp);
+    if (b.n && b.b[b.n - 1] == '\n') b.n--;
+    bc(&b, 0);
+    ed_insert(b.b);
+    free(b.b);
+    ed_goto(0, 0);
+    dirty = 0;
+    return 1;
+}
+
+static void cand_add(const char *c)
+{
+    size_t n = strlen(ctext);
+    int i;
+    if (ncand >= MAXCAND || strncmp(c, ctext, n)) return;
+    for (i = 0; i < ncand; i++)
+        if (!strcmp(cand[i], c)) return;
+    strncpy(cand[ncand], c, sizeof cand[0] - 1);
+    cand[ncand][sizeof cand[0] - 1] = 0;
+    ncand++;
+}
+
+/* completion generators: they call add() for every possible full string;
+ * the core keeps those that start with the typed text. */
+void ed_gen_buffers(const char *text, void (*add)(const char *))
+{
+    int i;
+    (void)text;
+    for (i = 0; i < nbufs; i++) add(bufs[i]->name);
+}
+
+void ed_gen_commands(const char *text, void (*add)(const char *))
+{
+    int i;
+    (void)text;
+    for (i = 0; i < ncmds; i++) add(cmds[i].name);
+}
+
+void ed_gen_files(const char *text, void (*add)(const char *))
+{
+    char dir[512], real[1024], path[2048], out[1100];
+    const char *sl = strrchr(text, '/'), *base, *h;
+    size_t dl = sl ? (size_t)(sl - text) + 1 : 0, bl;
+    DIR *d;
+    struct dirent *e;
+    struct stat st;
+
+    if (!strcmp(text, "~")) { add("~/"); return; }
+    if (dl >= sizeof dir) return;
+    base = text + dl;
+    bl = strlen(base);
+    memcpy(dir, text, dl);
+    dir[dl] = 0;
+    if (dl >= 2 && dir[0] == '~' && dir[1] == '/') {
+        h = getenv("HOME");
+        if (!h) return;
+        snprintf(real, sizeof real, "%s/%s", h, dir + 2);
+    } else {
+        snprintf(real, sizeof real, "%s", dl ? dir : ".");
+    }
+    d = opendir(real);
+    if (!d) return;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (e->d_name[0] == '.' && base[0] != '.') continue;
+        if (strncmp(e->d_name, base, bl)) continue;
+        snprintf(path, sizeof path, "%s/%s", real, e->d_name);
+        snprintf(out, sizeof out, "%s%s%s", dir, e->d_name,
+                 (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? "/" : "");
+        add(out);
+    }
+    closedir(d);
+}
+
+/* TAB: extend buf to the longest common prefix, list matches in the modeline */
+static void complete(char *buf, int size,
+                     void (*gen)(const char *, void (*)(const char *)))
+{
+    char text[512];
+    const char *sl;
+    int i, j, l, off, len;
+
+    strncpy(text, buf, sizeof text - 1);
+    text[sizeof text - 1] = 0;
+    ctext = text;
+    ncand = 0;
+    hint[0] = 0;
+    gen(text, cand_add);
+    if (!ncand) { snprintf(hint, sizeof hint, "[no match]"); return; }
+    l = (int)strlen(cand[0]);
+    for (i = 1; i < ncand; i++) {
+        for (j = 0; j < l && cand[i][j] == cand[0][j]; j++)
+            ;
+        l = j;
+    }
+    if (l >= size) l = size - 1;
+    if (l > (int)strlen(buf)) { memcpy(buf, cand[0], (size_t)l); buf[l] = 0; }
+    if (ncand == 1) { snprintf(hint, sizeof hint, "[sole completion]"); return; }
+    sl = strrchr(text, '/');
+    off = sl ? (int)(sl - text) + 1 : 0;
+    len = snprintf(hint, sizeof hint, "%d matches:", ncand);
+    for (i = 0; i < ncand; i++) {
+        int k = (int)strlen(cand[i] + off) + 2;
+        if (len + k + 4 >= (int)sizeof hint) {
+            snprintf(hint + len, sizeof hint - (size_t)len, " ...");
+            break;
+        }
+        len += snprintf(hint + len, sizeof hint - (size_t)len, " %s", cand[i] + off);
+    }
+}
+
+int ed_prompt_c(const char *p, char *buf, int size,
+                void (*gen)(const char *, void (*)(const char *)))
 {
     int n = 0, c;
     buf[0] = 0;
+    hint[0] = 0;
     prompting = 1;
     for (;;) {
         snprintf(msg, sizeof msg, "%s%s", p, buf);
         refresh();
         c = read_key();
+        if (c == C('i')) {
+            if (gen) { complete(buf, size, gen); n = (int)strlen(buf); }
+            continue;
+        }
+        hint[0] = 0;
         if (c == C('m') || c == C('j')) {
             prompting = 0;
             msg[0] = 0;
@@ -595,11 +1241,23 @@ int ed_prompt(const char *p, char *buf, int size)
             return 0;
         } else if (c == 127 || c == C('h')) {
             if (n > 0) buf[--n] = 0;
+        } else if (c == C('u')) {
+            n = 0;
+            buf[0] = 0;
+        } else if (c == C('w')) {
+            while (n > 0 && buf[n - 1] == ' ') n--;
+            while (n > 0 && buf[n - 1] != ' ' && buf[n - 1] != '/') n--;
+            buf[n] = 0;
         } else if (((c >= 32 && c < 127) || (c >= 128 && c < 256)) && n < size - 1) {
             buf[n++] = (char)c;
             buf[n] = 0;
         }
     }
+}
+
+int ed_prompt(const char *p, char *buf, int size)
+{
+    return ed_prompt_c(p, buf, size, NULL);
 }
 
 /* compile src to memory and call entry(). states are never freed:
@@ -621,6 +1279,8 @@ static int run_src(const char *src, const char *entry, const char *file)
 #endif
     if (lp) tcc_set_lib_path(s, lp);
     tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
+    lp = getenv("EMC_DIR");
+    tcc_add_include_path(s, lp ? lp : EMC_DIR);
     EXPORT(ed_x); EXPORT(ed_y); EXPORT(ed_lines); EXPORT(ed_rows);
     EXPORT(ed_line); EXPORT(ed_file); EXPORT(ed_setfile); EXPORT(ed_goto);
     EXPORT(ed_insert); EXPORT(ed_delete); EXPORT(ed_clear);
@@ -631,6 +1291,15 @@ static int run_src(const char *src, const char *entry, const char *file)
     EXPORT(ed_buf_switch); EXPORT(ed_buf_exists); EXPORT(ed_buf_kill);
     EXPORT(ed_buf_count); EXPORT(ed_buf_name); EXPORT(ed_buf_file);
     EXPORT(ed_buf_modified); EXPORT(ed_buf_cur); EXPORT(ed_buf_prev);
+    EXPORT(ed_prompt_c); EXPORT(ed_gen_buffers); EXPORT(ed_gen_commands);
+    EXPORT(ed_gen_files);
+    EXPORT(ed_win_count); EXPORT(ed_split); EXPORT(ed_win_next);
+    EXPORT(ed_win_close); EXPORT(ed_win_only); EXPORT(ed_show);
+    EXPORT(ed_modcount); EXPORT(ed_line_len); EXPORT(ed_text); EXPORT(ed_range);
+    EXPORT(ed_replace); EXPORT(ed_hl_add); EXPORT(ed_hl_clear);
+    EXPORT(ed_watch); EXPORT(ed_unwatch); EXPORT(ed_idle);
+    EXPORT(ed_bind_buf); EXPORT(ed_buf_append); EXPORT(ed_buf_set);
+    EXPORT(ed_find_file);
     EXPORT(ed_defun); EXPORT(ed_call); EXPORT(ed_cmd_count); EXPORT(ed_cmd_name);
     full = (char *)xrealloc(NULL, strlen(hdr) + strlen(src) + 1);
     strcpy(full, hdr);
@@ -695,6 +1364,13 @@ static void preflight(void)
     const char *d = getenv("EMC_DIR");
     int ok;
 
+    snprintf(p, sizeof p, "%s/emc.h", d ? d : EMC_DIR);
+    s = read_all(p);
+    if (!s) {
+        fprintf(stderr, "emc: cannot read %s (make install, or set EMC_DIR)\n", p);
+        exit(1);
+    }
+    free(s);
     msg[0] = 0;
     ok = run_src("void init(void){}\n", "init", "selftest");
     if (ok) {
@@ -724,6 +1400,7 @@ int main(int argc, char **argv)
     char p[512], *s, *h;
     int k, i;
 
+    signal(SIGPIPE, SIG_IGN);
     targc = argc;
     targv = argv;
     buf_new("*scratch*");
@@ -753,6 +1430,9 @@ int main(int argc, char **argv)
         if (k == 28) exit(0); /* C-\ : emergency exit, always works */
         prevkey = curkey;
         curkey = k;
+        for (i = 0; i < nbb; i++)
+            if (bbinds[i].key == k && !strcmp(bbinds[i].buf, bufs[curbuf]->name)) break;
+        if (i < nbb) { bbinds[i].fn(); continue; }
         for (i = 0; i < nbinds; i++)
             if (binds[i].key == k) break;
         if (i < nbinds) binds[i].fn();

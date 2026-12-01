@@ -1,4 +1,5 @@
 /* home.c - *homepage* and *scratch* buffers. homepage is shown when no file given. */
+#include "emc.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -17,11 +18,14 @@ void init(void)
     ed_insert(
 "emc - tiny emacs-like editor, scripted in C (libtcc JIT)\n"
 "\n"
-"  C-x C-f  open file          C-x C-s  save\n"
+"  C-x C-f  open file          C-x C-s  save     TAB completes in prompts\n"
 "  C-x b    switch buffer      C-x k    kill buffer     C-x C-b  list buffers\n"
 "  M-x      run named command (RET alone lists them)\n"
 "  M-:      eval a C snippet   C-x C-e  eval current line as C\n"
 "  C-x C-l  load a script file (its init() runs)\n"
+"  C-x 2/3  split stacked / side by side   C-x o  other window   C-x 0/1  close\n"
+"  M-x shell  shell buffer     M-!      run a shell command\n"
+"  M-. M-, M-? M-/  clangd: definition, back, references, complete (C-c h r f d)\n"
 "  C-x C-c  quit               C-\\      emergency exit\n"
 "\n"
 "add a command on the fly: save this as test.c\n"

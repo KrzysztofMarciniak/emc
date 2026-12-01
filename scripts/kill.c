@@ -1,4 +1,5 @@
 /* kill.c - kill ring (single slot), mark, region */
+#include "emc.h"
 #include <stdlib.h>
 #include <string.h>
 

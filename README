@@ -54,6 +54,24 @@ KEYS
     C-x b    switch buffer (RET = previous)     C-x k    kill buffer
     C-x C-b  list buffers                       C-x C-c  quit
     M-x      run a named command (RET alone lists them in *Commands*)
+    TAB      in any prompt with completion (find file, buffers, M-x, load):
+             extends to the common prefix, lists matches in the modeline
+             prompt editing: C-u clear line, C-w delete word/path part, C-g cancel
+    C-x 2    split window, stacked (horizontal split)
+    C-x 3    split window, side by side (vertical split)
+    C-x o    other window        C-x 0  close this window
+    C-x 1    keep only this window
+    M-x shell, C-c s   shell in the *shell* buffer. RET runs the last line,
+             TAB completes files, C-c C-c interrupts. plain pipe, no curses apps
+    M-!      run one shell command (output in message line or a window)
+    LSP (clangd, starts by itself on .c/.h/.cpp files, see scripts/lsp.c):
+      M-. definition   M-, back   M-? references   M-/ complete at point
+      C-c h hover   C-c H hover window   C-c r rename   C-c f format
+      C-c d diagnostics list   C-c n / C-c p next / previous diagnostic
+      M-RET (or RET) on a line of *references* / *diagnostics* visits it
+      errors are underlined in red, warnings yellow; the one under the
+      cursor is shown in the message line. EMC_CLANGD="clangd --flag" sets the
+      command, EMC_LSP=0 turns auto-start off, M-x lsp-start|stop|restart|status
     M-:      eval a C snippet     C-x C-e  eval current line as C
     C-x C-l  load a script file, runs its init()
 
@@ -94,6 +112,8 @@ SCRIPTS
     eval.c        M-x, M-:, C-x C-e, C-x C-l
     home.c        *homepage* and *scratch* contents
 
+    emc.h         the API declarations (installed next to the scripts)
+
     a script is plain C and may #include libc headers. init() is called
     after it loads. every command is registered with ed_defun().
 
@@ -128,6 +148,32 @@ API  (declared automatically in every script)
     ui / system
       void ed_msg(const char *s)
       int  ed_prompt(const char *p, char *buf, int size)   1 = RET, 0 = C-g
+      int  ed_prompt_c(p, buf, size, gen)  same, TAB completes using gen
+      -- text (line, byte column; 0-based)
+      char *ed_text(void)                  whole buffer, malloc'd, free() it
+      char *ed_range(y0, x0, y1, x1)       text between two positions, malloc'd
+      void ed_replace(y0, x0, y1, x1, s)   replace a range, cursor after s
+      int  ed_line_len(int y)              int ed_modcount(void)  bumps per edit
+      int  ed_find_file(path)              open or switch to a file buffer
+      void ed_buf_append(name, text)       append to any buffer, no switching
+      void ed_buf_set(name, text)          replace the content of any buffer
+      -- highlights
+      void ed_hl_add(tag, y, x0, x1, sgr)  sgr like "4;31" (underline, red)
+      void ed_hl_clear(tag)                clear this tag in the current buffer
+                                           (tag < 0 clears every span)
+      -- events
+      void ed_watch(fd, fn)  fn(fd) runs when fd is readable (pipes, sockets)
+      void ed_unwatch(fd)
+      void ed_idle(fn)       fn() runs after 100ms without a keypress
+      void ed_bind_buf(buffer, key, fn)    key that only works in that buffer
+      -- windows
+      int ed_split(vertical)  0 = stacked, 1 = side by side. focus stays
+      void ed_win_next(void)  int ed_win_close(void)  void ed_win_only(void)
+      int ed_win_count(void)  void ed_show(buffer)    show buffer in another
+                                                      window, split if needed
+      gen = ed_gen_buffers | ed_gen_commands | ed_gen_files, or your own:
+        void gen(const char *text, void (*add)(const char *))
+        call add(full_candidate) for each; emc keeps those starting with text
       int  ed_load(const char *name)       compile + run script, calls init()
       int  ed_eval(const char *code)       run a snippet
       int  ed_argc(void)  const char *ed_argv(int i)
@@ -151,6 +197,14 @@ EXAMPLE  ~/.emc.c
         ed_defun("upcase-line", upcase_line);
         ed_bind(M('u'), upcase_line);
     }
+
+CLANGD / EDITORS
+    every script does  #include "emc.h"  (also injected automatically, the
+    include is for tooling). scripts/compile_flags.txt and compile_flags.txt
+    are picked up by clangd: open scripts/*.c or main.c and completion,
+    diagnostics and go-to-definition work. for ~/.emc.c copy scripts/emc.h
+    next to it (or add -I/usr/local/share/emc to a compile_flags.txt there).
+    make check   syntax-checks all scripts with $(CC).
 
 NOTES
     - no undo, no utf-8 column handling, single-slot kill ring, one window.

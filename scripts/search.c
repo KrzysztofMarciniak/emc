@@ -1,4 +1,5 @@
 /* search.c - forward search, C-s again with empty input repeats */
+#include "emc.h"
 #include <string.h>
 
 static char last[128];
