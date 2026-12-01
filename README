@@ -1,0 +1,158 @@
+emc - tiny emacs-like terminal editor. core in C89, every command is a
+C script JIT-compiled at startup with libtcc.
+
+BUILD (make)
+    needs: tcc, libtcc dev files, libc headers
+
+    make
+    sudo make install        (PREFIX=/usr/local)
+
+    binary:  $(PREFIX)/bin/emc
+    scripts: $(PREFIX)/share/emc/*.c
+
+BUILD (manual, no make)
+    1. find the dir holding libtcc1.a:
+         find / -name libtcc1.a 2>/dev/null
+    2. compile (TCC_LIBDIR is optional, see EMC_TCC below):
+         cc -std=c89 -O2 \
+            -DEMC_DIR='"/usr/local/share/emc"' \
+            -DTCC_LIBDIR='"/usr/lib/tcc"' \
+            -o emc main.c -ltcc -ldl
+
+       add -L/path -I/path if libtcc.h / libtcc.so are not in default dirs.
+
+    3. install:
+         mkdir -p /usr/local/share/emc
+         cp scripts/*.c /usr/local/share/emc/
+         cp emc /usr/local/bin/
+    run without installing:
+         EMC_DIR=$PWD/scripts ./emc [file]
+
+RUN
+    emc [file]
+
+    env EMC_DIR   script dir override (default: compiled in)
+    env EMC_TCC   dir containing libtcc1.a ("libtcc1.a not found");
+                  make autodetects it; override with make TCCLIB=/dir
+
+STARTUP
+    0. before the terminal goes raw, emc compiles two tiny test snippets
+       (plain + #include <string.h>) and checks entrypoint.c is readable.
+       on failure it prints why on stderr and exits.
+       C-\ always exits the editor, even if no script loaded.
+    1. core loads  $EMC_DIR/entrypoint.c  and calls init()
+    2. entrypoint.c loads the others with ed_load(); each binds keys
+    3. ~/.emc.c (if present) is loaded last; its binds override the rest
+    4. no file argument: *homepage* is shown. *scratch* always exists.
+
+KEYS
+    C-f C-b C-n C-p C-a C-e M-f M-b M-< M-> C-v M-v C-l   movement
+    C-d DEL RET TAB                                        editing
+    C-k C-y C-@ C-w M-w C-g                                kill/mark/region
+    C-s                                                    search
+    C-x C-f  open file (one buffer per file)    C-x C-s  save
+    C-x b    switch buffer (RET = previous)     C-x k    kill buffer
+    C-x C-b  list buffers                       C-x C-c  quit
+    M-x      run a named command (RET alone lists them in *Commands*)
+    M-:      eval a C snippet     C-x C-e  eval current line as C
+    C-x C-l  load a script file, runs its init()
+
+ADD A COMMAND ON THE FLY
+    1. write test.c anywhere:
+
+         static void say_hello(void) { ed_msg("hello"); }
+
+         void init(void)
+         {
+             ed_defun("say-hello", say_hello);   /* M-x say-hello    */
+             ed_bind(CX('h'), say_hello);        /* optional: C-x h  */
+         }
+
+    2. in emc:  C-x C-l  test.c  RET     (compiles + runs init())
+    3. call it: M-x  say-hello  RET      (or C-x h)
+
+    edit test.c, C-x C-l it again: the name/binding is replaced.
+    one-liners without a file: M-: ed_msg("hi")
+    a name without '/' is looked up in EMC_DIR first, then the cwd;
+    use ./test.c or an absolute path to force a location.
+    put it in ~/.emc.c to have it at every startup.
+
+BUFFERS
+    each buffer has name, file, text, cursor, modified flag.
+    open file  -> new buffer named after the file (name<2> if taken)
+    C-x b name -> switch, creating the buffer if it does not exist
+    quit asks if any buffer is modified.
+
+SCRIPTS
+    entrypoint.c  load order, C-x prefix
+    movement.c    movement
+    edit.c        basic editing
+    kill.c        kill ring (single slot), mark, region
+    search.c      forward search (empty input repeats last)
+    buffer.c      C-x b, C-x k, C-x C-b
+    file.c        open/save/quit, opens argv[1]
+    eval.c        M-x, M-:, C-x C-e, C-x C-l
+    home.c        *homepage* and *scratch* contents
+
+    a script is plain C and may #include libc headers. init() is called
+    after it loads. every command is registered with ed_defun().
+
+API  (declared automatically in every script)
+    text
+      int  ed_x(void), ed_y(void)          cursor column / line
+      int  ed_lines(void), ed_rows(void)   line count / visible rows
+      const char *ed_line(int y)           line text ("" if out of range)
+      void ed_goto(int y, int x)           move cursor (clamped)
+      void ed_insert(const char *s)        insert; '\n' splits the line
+      void ed_delete(int n)                delete n chars forward
+      void ed_clear(void)                  empty current buffer
+      void ed_recenter(void)
+    file / state
+      const char *ed_file(void)  void ed_setfile(const char *f)
+      int  ed_modified(void)     void ed_set_modified(int m)
+    buffers
+      int  ed_buf_switch(const char *name)   switch, create if missing
+      int  ed_buf_exists(const char *name)
+      int  ed_buf_kill(const char *name)     0 on failure / last buffer
+      int  ed_buf_count(void)
+      const char *ed_buf_name(int i), *ed_buf_file(int i)
+      int  ed_buf_modified(int i)
+      const char *ed_buf_cur(void), *ed_buf_prev(void)
+    commands / keys
+      void ed_defun(const char *name, void (*fn)(void))   M-x name
+      int  ed_call(const char *name)
+      int  ed_cmd_count(void), const char *ed_cmd_name(int i)
+      void ed_bind(int key, void (*fn)(void))
+      void ed_prefix(int key, int base)    key then k => base + k
+      int  ed_prevkey(void)                key before the current one
+    ui / system
+      void ed_msg(const char *s)
+      int  ed_prompt(const char *p, char *buf, int size)   1 = RET, 0 = C-g
+      int  ed_load(const char *name)       compile + run script, calls init()
+      int  ed_eval(const char *code)       run a snippet
+      int  ed_argc(void)  const char *ed_argv(int i)
+      void ed_quit(void)
+
+    keys: C('x') ctrl   M('x') meta   CX('x') after C-x  (CX(C('s')) = C-x C-s)
+    arrows/home/end/del/pgup/pgdn arrive as C-p C-n C-f C-b C-a C-e C-d M-v C-v.
+    DEL (127) is backspace. unbound printable keys self-insert.
+
+EXAMPLE  ~/.emc.c
+    static void upcase_line(void)
+    {
+        char buf[1024]; const char *l = ed_line(ed_y()); int i, n = 0;
+        for (i = 0; l[i] && i < 1000; i++)
+            buf[n++] = (l[i] >= 'a' && l[i] <= 'z') ? l[i] - 32 : l[i];
+        buf[n] = 0;
+        ed_goto(ed_y(), 0); ed_delete(i); ed_insert(buf);
+    }
+    void init(void)
+    {
+        ed_defun("upcase-line", upcase_line);
+        ed_bind(M('u'), upcase_line);
+    }
+
+NOTES
+    - no undo, no utf-8 column handling, single-slot kill ring, one window.
+    - script states are never freed (bound functions must stay valid).
+    - a script crash restores the terminal and exits.
