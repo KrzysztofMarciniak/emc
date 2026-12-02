@@ -4,7 +4,6 @@
 #include <string.h>
 
 static char *ring;
-static int mx, my = -1;
 
 static void put(const char *s, int append)
 {
@@ -40,16 +39,15 @@ static void yank(void)
 
 static void setmark(void)
 {
-    mx = ed_x();
-    my = ed_y();
+    ed_mark_set();
     ed_msg("mark set");
 }
 
 static void region(int cut)
 {
-    int y1 = my, x1 = mx, y2 = ed_y(), x2 = ed_x(), y, t, total = 0, from, to, l, n = 0;
+    int y1 = ed_mark_y(), x1 = ed_mark_x(), y2 = ed_y(), x2 = ed_x(), y, t, total = 0, from, to, l, n = 0;
     char *b;
-    if (my < 0 || my >= ed_lines()) { ed_msg("no mark"); return; }
+    if (y1 < 0) { ed_msg("no mark"); return; }
     if (y1 > y2 || (y1 == y2 && x1 > x2)) {
         t = y1; y1 = y2; y2 = t;
         t = x1; x1 = x2; x2 = t;
@@ -78,12 +76,12 @@ static void region(int cut)
         ed_goto(y1, x1);
         ed_delete(total);
     }
-    my = -1;
+    ed_mark_clear();
 }
 
 static void cut_region(void) { region(1); }
 static void copy_region(void) { region(0); }
-static void cancel(void) { my = -1; ed_msg("quit"); }
+static void cancel(void) { ed_mark_clear(); ed_msg("quit"); }
 
 void init(void)
 {

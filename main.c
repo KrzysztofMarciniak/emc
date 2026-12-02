@@ -78,6 +78,9 @@ static Cell *grid;
 static int gcap;
 static BBind bbinds[MAXBB];
 static int nbb;
+#define SELKEY 3000                     /* shifted arrows: SELKEY + plain key */
+static int markbuf = -1, mky = -1, mkx, shiftmark;
+static int centermode, zoomwin = -1;
 
 static void refresh(void);
 
@@ -349,6 +352,20 @@ static int read_key(void)
         e = rdt();
         if (e >= '0' && e <= '9') {
             f = rdt();
+            if (f == ';') {             /* modified arrows: ESC [ 1 ; mod X */
+                f = rdt();
+                d = rdt();
+                switch (d) {
+                case 'A': e = C('p'); break;
+                case 'B': e = C('n'); break;
+                case 'C': e = C('f'); break;
+                case 'D': e = C('b'); break;
+                case 'H': e = C('a'); break;
+                case 'F': e = C('e'); break;
+                default: return 27;
+                }
+                return f == '2' ? SELKEY + e : e;
+            }
             if (f == '~') {
                 switch (e) {
                 case '3': return C('d');
@@ -470,6 +487,7 @@ static void render_win(int w, int *crow, int *ccol)
     Buffer *B = bufs[W->buf];
     int active = (w == curwin);
     int th = n->h - 1, ww = n->w, y, j, col, k, sp, nrs, rs[32], i, rx;
+    int selact = 0, sy = 0, sx = 0, ey = 0, ex = 0, t;
     int *pcy, *pcx, *proff, *pcoff;
     unsigned char ch;
     char tmp[600];
@@ -484,15 +502,32 @@ static void render_win(int w, int *crow, int *ccol)
     if (*pcy < 0) *pcy = 0;
     if (*pcx > B->rows[*pcy].n) *pcx = B->rows[*pcy].n;
     rx = rx_of(&B->rows[*pcy], *pcx);
-    if (*pcy < *proff) *proff = *pcy;
-    if (*pcy >= *proff + th) *proff = *pcy - th + 1;
-    if (*proff < 0) *proff = 0;
+    if (centermode) {
+        *proff = *pcy - th / 2;         /* may be < 0: blank lines above */
+    } else {
+        if (*proff < 0) *proff = 0;
+        if (*pcy < *proff) *proff = *pcy;
+        if (*pcy >= *proff + th) *proff = *pcy - th + 1;
+    }
     if (rx < *pcoff) *pcoff = rx;
     if (rx >= *pcoff + ww) *pcoff = rx - ww + 1;
     if (active) curth = th;
+    if (active && mky >= 0 && markbuf == W->buf) {
+        if (mky >= B->nrows) mky = -1;
+        else {
+            if (mkx > B->rows[mky].n) mkx = B->rows[mky].n;
+            sy = mky; sx = mkx; ey = *pcy; ex = *pcx;
+            if (ey < sy || (ey == sy && ex < sx)) {
+                t = sy; sy = ey; ey = t;
+                t = sx; sx = ex; ex = t;
+            }
+            selact = 1;
+        }
+    }
 
     for (y = 0; y < th; y++) {
         i = *proff + y;
+        if (i < 0) continue;
         if (i >= B->nrows) { put_cell(n->y + y, n->x, '~', -1); continue; }
         for (k = 0, nrs = 0; k < nspans && nrs < 32; k++)
             if (spans[k].buf == W->buf && spans[k].y == i) rs[nrs++] = k;
@@ -502,6 +537,8 @@ static void render_win(int w, int *crow, int *ccol)
             sp = -1;
             for (k = 0; k < nrs; k++)
                 if (j >= spans[rs[k]].x0 && j < spans[rs[k]].x1) { sp = rs[k]; break; }
+            if (selact && (i > sy || (i == sy && j >= sx)) &&
+                (i < ey || (i == ey && j < ex))) sp = -4;
             if (ch == '\t') {
                 do {
                     if (col >= *pcoff && col < *pcoff + ww)
@@ -515,9 +552,14 @@ static void render_win(int w, int *crow, int *ccol)
                 col++;
             }
         }
+        if (selact && i >= sy && i < ey && (i > sy || sx <= B->rows[i].n) &&
+            col >= *pcoff && col < *pcoff + ww)
+            put_cell(n->y + y, n->x + col - *pcoff, ' ', -4);
     }
-    len = snprintf(tmp, sizeof tmp, " -- %s%s  (%d,%d)  %d lines",
-                   B->name, B->dirty ? " *" : "", *pcy + 1, *pcx + 1, B->nrows);
+    len = snprintf(tmp, sizeof tmp, " -- %s%s  (%d,%d)  %d lines%s%s",
+                   B->name, B->dirty ? " *" : "", *pcy + 1, *pcx + 1, B->nrows,
+                   (active && zoomwin == w) ? "  [zoom]" : "",
+                   centermode ? "  [center]" : "");
     if (active && prompting && hint[0])
         len = snprintf(tmp, sizeof tmp, " %s", hint);
     if (len > (int)sizeof tmp - 1) len = (int)sizeof tmp - 1;
@@ -561,9 +603,17 @@ static void refresh(void)
     }
     for (i = 0; i < sr * sc; i++) { grid[i].ch = ' '; grid[i].sp = -1; }
     layout(root, 0, 0, sr - 1, sc);
-    for (i = 0; i < MAXWIN; i++)
-        if (wins[i].used) render_win(i, &crow, &ccol);
-    draw_seps(root);
+    if (zoomwin >= 0 && (zoomwin != curwin || !wins[zoomwin].used || nwins < 2))
+        zoomwin = -1;
+    if (zoomwin >= 0) {                 /* zoomed: only this window, full screen */
+        Node *zn = wins[zoomwin].node;
+        zn->y = 0; zn->x = 0; zn->h = sr - 1; zn->w = sc;
+        render_win(zoomwin, &crow, &ccol);
+    } else {
+        for (i = 0; i < MAXWIN; i++)
+            if (wins[i].used) render_win(i, &crow, &ccol);
+        draw_seps(root);
+    }
 
     a->n = 0;
     bs(a, "\x1b[?25l\x1b[H");
@@ -573,7 +623,7 @@ static void refresh(void)
             sp = grid[y * sc + x].sp;
             if (sp != cur) {
                 bs(a, "\x1b[m");
-                if (sp == -2) bs(a, "\x1b[7m");
+                if (sp == -2 || sp == -4) bs(a, "\x1b[7m");
                 else if (sp == -3) bs(a, "\x1b[7;2m");
                 else if (sp >= 0 && sp < nspans) { bs(a, "\x1b["); bs(a, spans[sp].sgr); bs(a, "m"); }
                 cur = sp;
@@ -744,6 +794,8 @@ int ed_buf_kill(const char *name)
     }
     if (prevbuf == i) prevbuf = -1;
     else if (prevbuf > i) prevbuf--;
+    if (markbuf == i) mky = -1;
+    else if (markbuf > i) markbuf--;
     return 1;
 }
 
@@ -780,6 +832,7 @@ int ed_split(int vertical)
     Node *n, *na, *nb;
     int k;
     win_init();
+    zoomwin = -1;
     layout(root, 0, 0, sr - 1, sc);     /* sizes may be stale between redraws */
     n = wins[curwin].node;
     if (vertical ? n->w < 21 : n->h < 6) { setmsg("window too small"); return 0; }
@@ -857,6 +910,7 @@ void ed_win_only(void)
 {
     int i;
     win_init();
+    zoomwin = -1;
     wins[curwin].cx = cx; wins[curwin].cy = cy;
     wins[curwin].roff = roff; wins[curwin].coff = coff;
     node_free(root);
@@ -874,11 +928,40 @@ void ed_show(const char *name)
     int i = buf_new(name), k;
     if (i < 0) return;
     win_init();
+    zoomwin = -1;
     if (nwins < 2 && !ed_split(0)) return;
     for (k = 0; k < MAXWIN; k++)
         if (wins[k].used && k != curwin) break;
     wins[k].buf = i;
     wins[k].cx = wins[k].cy = wins[k].roff = wins[k].coff = 0;
+    need_redraw = 1;
+}
+
+/* ---------- selection / zoom / center API ---------- */
+
+/* the mark is one global position; the selection is mark..cursor, shown
+ * in reverse video in the active window while the mark is set. */
+void ed_mark_set(void) { markbuf = curbuf; mky = cy; mkx = cx; shiftmark = 0; need_redraw = 1; }
+void ed_mark_clear(void) { mky = -1; shiftmark = 0; need_redraw = 1; }
+int ed_mark_y(void) { return (mky >= 0 && markbuf == curbuf && mky < nrows) ? mky : -1; }
+int ed_mark_x(void) { return mkx; }
+
+int ed_zoom_get(void) { return zoomwin >= 0; }
+
+void ed_zoom_set(int on)
+{
+    win_init();
+    if (on && nwins < 2) { setmsg("only one window"); return; }
+    zoomwin = on ? curwin : -1;
+    need_redraw = 1;
+}
+
+int ed_center_get(void) { return centermode; }
+
+void ed_center_set(int on)
+{
+    centermode = on != 0;
+    if (!centermode && roff < 0) roff = 0;
     need_redraw = 1;
 }
 
@@ -1076,18 +1159,83 @@ static int same_file(const char *a, const char *b)
     return realpath(a, ra) && realpath(b, rb) && !strcmp(ra, rb);
 }
 
-/* open a file in a buffer (reusing one that already has it) */
+static int cmp_name(const void *a, const void *b)
+{
+    return strcmp(*(char * const *)a, *(char * const *)b);
+}
+
+/* fill the current buffer with the names in dir (dir ends with '/');
+ * sub-directories get a trailing '/'. sorted, ".." included. */
+static void dir_fill(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    struct stat st;
+    char path[4200], **v = NULL;
+    int n = 0, i, l;
+
+    if (!d) { setmsg("cannot read directory"); return; }
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".")) continue;
+        snprintf(path, sizeof path, "%s%s", dir, e->d_name);
+        l = (int)strlen(e->d_name);
+        v = (char **)xrealloc(v, sizeof(char *) * (size_t)(n + 1));
+        v[n] = sdup(e->d_name, l + 1);
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) { v[n][l] = '/'; v[n][l + 1] = 0; }
+        n++;
+    }
+    closedir(d);
+    qsort(v, (size_t)n, sizeof(char *), cmp_name);
+    ed_clear();
+    for (i = 0; i < n; i++) {
+        if (i) ed_insert("\n");
+        ed_insert(v[i]);
+        free(v[i]);
+    }
+    free(v);
+    ed_goto(0, 0);
+    dirty = 0;
+}
+
+/* open a file in a buffer (reusing one that already has it).
+ * a directory opens a buffer listing its filenames, one per line. */
 int ed_find_file(const char *in)
 {
-    char full[512], name[64];
+    char full[512], name[64], real[4096], tmp[4096];
     const char *f = in, *base, *h, *bf;
+    struct stat st;
     FILE *fp;
     Buf b;
-    int c, i;
+    int c, i, n;
 
     if (in[0] == '~' && (in[1] == '/' || !in[1]) && (h = getenv("HOME")) != NULL) {
         snprintf(full, sizeof full, "%s%s", h, in + 1);
         f = full;
+    }
+    if (stat(f, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (!realpath(f, real)) { setmsg("cannot open directory"); return 0; }
+        n = (int)strlen(real);
+        if (n > 1) { real[n++] = '/'; real[n] = 0; }
+        if (n >= (int)sizeof fname) { setmsg("path too long"); return 0; }
+        for (i = 0; i < nbufs; i++) {
+            bf = (i == curbuf) ? fname : bufs[i]->fname;
+            if (!strcmp(bf, real)) break;
+        }
+        if (i < nbufs) {
+            ed_buf_switch(bufs[i]->name);
+        } else {
+            strcpy(tmp, real);
+            if (n > 1) tmp[n - 1] = 0;
+            base = strrchr(tmp, '/');
+            base = base ? base + 1 : tmp;
+            snprintf(name, sizeof name, "%.60s/", base);
+            if (n == 1) strcpy(name, "/");
+            for (i = 2; buf_find(name) >= 0; i++) snprintf(name, sizeof name, "%.50s/<%d>", base, i);
+            if (!ed_buf_switch(name)) return 0;
+            ed_setfile(real);
+        }
+        dir_fill(real);
+        return 1;
     }
     for (i = 0; i < nbufs; i++) {
         bf = (i == curbuf) ? fname : bufs[i]->fname;
@@ -1300,6 +1448,8 @@ static int run_src(const char *src, const char *entry, const char *file)
     EXPORT(ed_watch); EXPORT(ed_unwatch); EXPORT(ed_idle);
     EXPORT(ed_bind_buf); EXPORT(ed_buf_append); EXPORT(ed_buf_set);
     EXPORT(ed_find_file);
+    EXPORT(ed_mark_set); EXPORT(ed_mark_clear); EXPORT(ed_mark_y); EXPORT(ed_mark_x);
+    EXPORT(ed_zoom_get); EXPORT(ed_zoom_set); EXPORT(ed_center_get); EXPORT(ed_center_set);
     EXPORT(ed_defun); EXPORT(ed_call); EXPORT(ed_cmd_count); EXPORT(ed_cmd_name);
     full = (char *)xrealloc(NULL, strlen(hdr) + strlen(src) + 1);
     strcpy(full, hdr);
@@ -1398,7 +1548,7 @@ static void preflight(void)
 int main(int argc, char **argv)
 {
     char p[512], *s, *h;
-    int k, i;
+    int k, i, sel;
 
     signal(SIGPIPE, SIG_IGN);
     targc = argc;
@@ -1428,15 +1578,22 @@ int main(int argc, char **argv)
             }
         }
         if (k == 28) exit(0); /* C-\ : emergency exit, always works */
+        sel = 0;
+        if (k >= SELKEY && k < SELKEY + 256) {      /* shift+arrow: extend selection */
+            k -= SELKEY;
+            sel = 1;
+            if (ed_mark_y() < 0) { ed_mark_set(); shiftmark = 1; }
+        }
         prevkey = curkey;
         curkey = k;
         for (i = 0; i < nbb; i++)
             if (bbinds[i].key == k && !strcmp(bbinds[i].buf, bufs[curbuf]->name)) break;
-        if (i < nbb) { bbinds[i].fn(); continue; }
+        if (i < nbb) { bbinds[i].fn(); if (shiftmark && !sel) ed_mark_clear(); continue; }
         for (i = 0; i < nbinds; i++)
             if (binds[i].key == k) break;
         if (i < nbinds) binds[i].fn();
         else if ((k >= 32 && k < 127) || (k >= 128 && k < 256)) insert_char(k);
+        if (shiftmark && !sel) ed_mark_clear();     /* plain key ends a shift selection */
     }
     return 0;
 }

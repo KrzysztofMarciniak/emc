@@ -50,10 +50,18 @@ KEYS
     C-d DEL RET TAB                                        editing
     C-k C-y C-@ C-w M-w C-g                                kill/mark/region
     C-s                                                    search
+    selection: C-@ sets the mark; mark..cursor is highlighted. C-w / M-w
+             cut / copy it, C-g clears. shift+arrows select too (any
+             other key ends that selection).
+    C-x z    zoom: current window fills the screen (toggle; switching,
+             splitting or closing windows un-zooms)
+    C-x c    center mode (toggle): cursor line stays in the middle
     C-x C-f  open file (one buffer per file)    C-x C-s  save
+             a directory opens a buffer with its filenames (dirs end in
+             '/'); RET on a line opens that entry, ../ goes up
     C-x b    switch buffer (RET = previous)     C-x k    kill buffer
     C-x C-b  list buffers                       C-x C-c  quit
-    M-x      run a named command (RET alone lists them in *Commands*)
+    M-x      run a named command (also: zoom-window, center-mode) (RET alone lists them in *Commands*)
     TAB      in any prompt with completion (find file, buffers, M-x, load):
              extends to the common prefix, lists matches in the modeline
              prompt editing: C-u clear line, C-w delete word/path part, C-g cancel
@@ -98,19 +106,21 @@ ADD A COMMAND ON THE FLY
 BUFFERS
     each buffer has name, file, text, cursor, modified flag.
     open file  -> new buffer named after the file (name<2> if taken)
+    open dir   -> buffer named dir/ listing the filenames, one per line
     C-x b name -> switch, creating the buffer if it does not exist
     quit asks if any buffer is modified.
 
 SCRIPTS
     entrypoint.c  load order, C-x prefix
     movement.c    movement
-    edit.c        basic editing
+    edit.c        basic editing (RET opens the entry in a directory buffer)
     kill.c        kill ring (single slot), mark, region
     search.c      forward search (empty input repeats last)
     buffer.c      C-x b, C-x k, C-x C-b
     file.c        open/save/quit, opens argv[1]
     eval.c        M-x, M-:, C-x C-e, C-x C-l
     home.c        *homepage* and *scratch* contents
+    view.c        zoom (C-x z), center mode (C-x c)
 
     emc.h         the API declarations (installed next to the scripts)
 
@@ -127,6 +137,11 @@ API  (declared automatically in every script)
       void ed_delete(int n)                delete n chars forward
       void ed_clear(void)                  empty current buffer
       void ed_recenter(void)
+    selection / view
+      void ed_mark_set(void), ed_mark_clear(void)   mark at cursor / drop it
+      int  ed_mark_y(void), ed_mark_x(void)         mark position, y = -1 if none
+      int  ed_zoom_get(void)   void ed_zoom_set(int on)
+      int  ed_center_get(void) void ed_center_set(int on)
     file / state
       const char *ed_file(void)  void ed_setfile(const char *f)
       int  ed_modified(void)     void ed_set_modified(int m)

@@ -1,9 +1,21 @@
 /* edit.c - basic editing */
 #include "emc.h"
 #include <string.h>
+#include <stdio.h>
 
 static void del(void) { ed_delete(1); }
-static void nl(void) { ed_insert("\n"); }
+static void nl(void)
+{
+    const char *f = ed_file(), *l = ed_line(ed_y());
+    char p[1024];
+    int n = (int)strlen(f);
+
+    if (n && f[n - 1] == '/') {         /* directory buffer: open this entry */
+        if (l[0]) { snprintf(p, sizeof p, "%s%s", f, l); ed_find_file(p); }
+        return;
+    }
+    ed_insert("\n");
+}
 static void tab(void) { ed_insert("\t"); }
 
 static void backspace(void)

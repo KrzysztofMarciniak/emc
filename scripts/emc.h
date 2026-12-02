@@ -101,4 +101,18 @@ void ed_win_only(void);
 int ed_win_count(void);
 void ed_show(const char *buf);          /* show buf in another window */
 
+/* selection: mark..cursor is highlighted while the mark is set.
+ * ed_mark_y() is -1 when there is no mark in the current buffer. */
+void ed_mark_set(void);
+void ed_mark_clear(void);
+int ed_mark_y(void);
+int ed_mark_x(void);
+
+/* zoom: the current window fills the screen. center: the cursor line stays
+ * in the middle of the window. */
+int ed_zoom_get(void);
+void ed_zoom_set(int on);
+int ed_center_get(void);
+void ed_center_set(int on);
+
 #endif

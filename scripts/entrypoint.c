@@ -12,6 +12,7 @@ void init(void)
     ed_load("search.c");
     ed_load("buffer.c");
     ed_load("window.c");
+    ed_load("view.c");
     ed_load("file.c");
     ed_load("eval.c");
     ed_load("shell.c");
