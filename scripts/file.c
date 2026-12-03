@@ -1,63 +1,71 @@
 /* file.c - open (one buffer per file), save, quit. opens argv[1] at startup. */
 #include "emc.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static int any_modified(void)
-{
-    int i;
-    for (i = 0; i < ed_buf_count(); i++)
-        if (ed_buf_modified(i)) return 1;
-    return 0;
+#define MAX_LENGTH_FILENAME                                                    \
+  256 // max length ext4 filename :
+      // https://web.archive.org/web/20210228121426/https://arvimal.blog/2016/07/21/max-file-name-length-in-an-ext4-file-system/
+
+static int any_modified(void) {
+  int i;
+  for (i = 0; i < ed_buf_count(); i++)
+    if (ed_buf_modified(i))
+      return 1;
+  return 0;
 }
 
 static void open_path(const char *in) { ed_find_file(in); }
 
-static void save(void)
-{
-    char p[256];
-    FILE *fp;
-    int i;
+static void save(void) {
+  char p[MAX_LENGTH_FILENAME];
+  FILE *fp;
+  int i;
 
-    if (!ed_file()[0]) {
-        if (!ed_prompt_c("write file: ", p, sizeof p, ed_gen_files) || !p[0]) return;
-        ed_setfile(p);
-    }
-    fp = fopen(ed_file(), "wb");
-    if (!fp) { ed_msg("cannot write file"); return; }
-    for (i = 0; i < ed_lines(); i++) {
-        fputs(ed_line(i), fp);
-        fputc('\n', fp);
-    }
-    fclose(fp);
-    ed_set_modified(0);
-    ed_msg("saved");
+  if (!*ed_file()) {
+    if (!ed_prompt_c("write file: ", p, sizeof p, ed_gen_files) || !p[0])
+      return;
+    ed_setfile(p);
+  }
+  fp = fopen(ed_file(), "wb");
+  if (!fp) {
+    ed_msg("cannot write file");
+    return;
+  }
+  for (i = 0; i < ed_lines(); i++) {
+    fputs(ed_line(i), fp);
+    fputc('\n', fp);
+  }
+  fclose(fp);
+  ed_set_modified(0);
+  ed_msg("saved");
 }
 
-static void open_cmd(void)
-{
-    char p[256];
-    if (ed_prompt_c("find file: ", p, sizeof p, ed_gen_files) && p[0]) open_path(p);
+static void open_cmd(void) {
+  char p[MAX_LENGTH_FILENAME];
+  if (ed_prompt_c("find file: ", p, sizeof p, ed_gen_files) && p[0])
+    open_path(p);
 }
 
-static void quit(void)
-{
-    char a[8];
-    if (any_modified()) {
-        if (!ed_prompt("modified buffers exist, quit? (y/n): ", a, sizeof a) || a[0] != 'y')
-            return;
-    }
-    ed_quit();
+static void quit(void) {
+  char a[8];
+  if (any_modified()) {
+    if (!ed_prompt("modified buffers exist, quit? (y/n): ", a, sizeof a) ||
+        (a[0] != 'y' && a[0] != 'Y'))
+      return;
+  }
+  ed_quit();
 }
 
-void init(void)
-{
-    ed_bind(CX(C('s')), save);
-    ed_bind(CX(C('f')), open_cmd);
-    ed_bind(CX(C('c')), quit);
-    ed_defun("save-buffer", save);
-    ed_defun("find-file", open_cmd);
-    ed_defun("save-buffers-kill-emacs", quit);
-    if (ed_argc() > 1) open_path(ed_argv(1));
+void init(void) {
+  ed_bind(CX(C('s')), save);
+  ed_bind(CX(C('f')), open_cmd);
+  ed_bind(CX(C('c')), quit);
+  ed_defun("save-buffer", save);
+  ed_defun("find-file", open_cmd);
+  ed_defun("save-buffers-kill-emacs", quit);
+  if (ed_argc() > 1)
+    open_path(ed_argv(1));
 }
