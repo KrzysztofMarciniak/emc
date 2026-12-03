@@ -1,68 +1,97 @@
 /* buffer.c - switch, kill, list buffers.  C-x b  C-x k  C-x C-b */
 #include "emc.h"
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#define MAX_LENGTH_BUFFER_NAME 128
+#define MAX_LENGTH_FILENAME 256
+static inline int ask_yes(const char *q) {
+  char a[8];
+  return ed_prompt(q, a, sizeof a) && (a[0] == 'y' || a[0] == 'Y');
+}
+static void switch_cmd(void) {
+  char b[MAX_LENGTH_BUFFER_NAME];
+  char pr[MAX_LENGTH_BUFFER_NAME + 32];
+  const char *p = ed_buf_prev();
 
-static int ask_yes(const char *q)
-{
-    char a[8];
-    return ed_prompt(q, a, sizeof a) && a[0] == 'y';
+  snprintf(pr, sizeof pr, "switch to buffer (default %s): ", p[0] ? p : "none");
+
+  if (!ed_prompt_c(pr, b, sizeof b, ed_gen_buffers))
+    return;
+
+  if (!b[0]) {
+    if (!p[0])
+      return;
+    snprintf(b, sizeof b, "%s", p);
+  }
+
+  ed_buf_switch(b);
 }
 
-static void switch_cmd(void)
-{
-    char b[64], pr[128];
-    const char *p = ed_buf_prev();
+static void kill_cmd(void) {
+  char b[MAX_LENGTH_BUFFER_NAME];
+  bool b_modified = false;
 
-    snprintf(pr, sizeof pr, "switch to buffer (default %s): ", p[0] ? p : "none");
-    if (!ed_prompt_c(pr, b, sizeof b, ed_gen_buffers)) return;
-    if (!b[0]) {
-        if (!p[0]) return;
-        snprintf(b, sizeof b, "%s", p);
+  if (!ed_prompt_c("kill buffer (default current): ", b, sizeof b,
+                   ed_gen_buffers))
+    return;
+  if (!b[0])
+    snprintf(b, sizeof b, "%s", ed_buf_cur());
+  if (!ed_buf_exists(b)) {
+    ed_msg("no such buffer");
+    return;
+  }
+
+  for (int i = 0; i < ed_buf_count(); i++) {
+    if (!strcmp(ed_buf_name(i), b)) {
+      b_modified = ed_buf_modified(i);
+      break;
     }
-    ed_buf_switch(b);
+  }
+  if (b_modified && !ask_yes("buffer modified, kill anyway? (y/n): "))
+    return;
+  if (!ed_buf_kill(b))
+    ed_msg("cannot kill the last buffer");
 }
-
-static void kill_cmd(void)
-{
-    char b[64];
-    int i, mod = 0;
-
-    if (!ed_prompt_c("kill buffer (default current): ", b, sizeof b, ed_gen_buffers)) return;
-    if (!b[0]) snprintf(b, sizeof b, "%s", ed_buf_cur());
-    if (!ed_buf_exists(b)) { ed_msg("no such buffer"); return; }
-    for (i = 0; i < ed_buf_count(); i++)
-        if (!strcmp(ed_buf_name(i), b)) mod = ed_buf_modified(i);
-    if (mod && !ask_yes("buffer modified, kill anyway? (y/n): ")) return;
-    if (!ed_buf_kill(b)) ed_msg("cannot kill the last buffer");
-}
-
 static void list_cmd(void)
 {
-    char cur[64], line[512];
-    int i;
+    char cur[MAX_LENGTH_BUFFER_NAME];
+    char line[MAX_LENGTH_BUFFER_NAME + MAX_LENGTH_FILENAME + 64];
+    const char *name;
+    bool current, modified;
 
     snprintf(cur, sizeof cur, "%s", ed_buf_cur());
+
     ed_buf_switch("*Buffer List*");
     ed_clear();
-    ed_insert("CM  Buffer                 File\n");
-    for (i = 0; i < ed_buf_count(); i++) {
-        snprintf(line, sizeof line, "%c%c  %-22s %s\n",
-                 strcmp(ed_buf_name(i), cur) ? ' ' : '.',
-                 (strcmp(ed_buf_name(i), "*Buffer List*") && ed_buf_modified(i)) ? '*' : ' ',
-                 ed_buf_name(i), ed_buf_file(i));
+
+    ed_insert("  Buffer                   File\n");
+    ed_insert("------------------------------------------------\n");
+
+    for (int i = 0; i < ed_buf_count(); i++) {
+        name = ed_buf_name(i);
+        current = !strcmp(name, cur);
+        modified = strcmp(name, "*buffer list*") && ed_buf_modified(i);
+
+        snprintf(line, sizeof line, "%c %-22s %c %s\n",
+                 current ? '>' : ' ',
+                 name,
+                 modified ? '*' : ' ',
+                 ed_buf_file(i));
+
         ed_insert(line);
     }
-    ed_set_modified(0);
+
+    ed_set_modified(false);
     ed_goto(0, 0);
 }
 
-void init(void)
-{
-    ed_bind(CX('b'), switch_cmd);
-    ed_bind(CX('k'), kill_cmd);
-    ed_bind(CX(C('b')), list_cmd);
-    ed_defun("switch-to-buffer", switch_cmd);
-    ed_defun("kill-buffer", kill_cmd);
-    ed_defun("list-buffers", list_cmd);
+void init(void) {
+  ed_bind(CX('b'), switch_cmd);
+  ed_bind(CX('k'), kill_cmd);
+  ed_bind(CX(C('b')), list_cmd);
+  ed_defun("switch-to-buffer", switch_cmd);
+  ed_defun("kill-buffer", kill_cmd);
+  ed_defun("list-buffers", list_cmd);
 }
