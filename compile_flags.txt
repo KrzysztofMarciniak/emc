@@ -1,6 +1,3 @@
--xc
--std=c89
--Wall
--D_DEFAULT_SOURCE
--D_POSIX_C_SOURCE=200809L
--DEMC_DIR="/usr/local/share/emc"
+- xc -
+    std = c89 - Wall - Isrc - D_DEFAULT_SOURCE - D_POSIX_C_SOURCE =
+              200809L - DEMC_DIR = "/usr/local/share/emc"

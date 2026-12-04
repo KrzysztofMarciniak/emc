@@ -5,10 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_LENGTH_FILENAME                                                    \
-  256 // max length ext4 filename :
-      // https://web.archive.org/web/20210228121426/https://arvimal.blog/2016/07/21/max-file-name-length-in-an-ext4-file-system/
-
 static int any_modified(void) {
   int i;
   for (i = 0; i < ed_buf_count(); i++)
@@ -20,7 +16,7 @@ static int any_modified(void) {
 static void open_path(const char *in) { ed_find_file(in); }
 
 static void save(void) {
-  char p[MAX_LENGTH_FILENAME];
+  char p[ed_get_max_filename_length()];
   FILE *fp;
   int i;
 
@@ -44,7 +40,7 @@ static void save(void) {
 }
 
 static void open_cmd(void) {
-  char p[MAX_LENGTH_FILENAME];
+  char p[ed_get_max_filename_length()];
   if (ed_prompt_c("find file: ", p, sizeof p, ed_gen_files) && p[0])
     open_path(p);
 }

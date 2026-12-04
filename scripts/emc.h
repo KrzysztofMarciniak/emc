@@ -34,6 +34,12 @@ void ed_setfile(const char *f);
 int ed_modified(void);
 void ed_set_modified(int m);
 
+/* limits of the core, as array sizes (NUL included). use these instead of
+ * hard-coded numbers: a name longer than the buffer-name size is truncated. */
+int ed_get_max_buffer_length_name(void);
+int ed_get_max_filename_length(void);
+int ed_get_max_path_length(void);        /* any absolute path */
+
 /* buffers */
 int ed_buf_switch(const char *n);
 int ed_buf_exists(const char *n);
@@ -77,7 +83,7 @@ int ed_line_len(int y);
 char *ed_text(void);                                  /* malloc'd; free() it */
 char *ed_range(int y0, int x0, int y1, int x1);       /* malloc'd; free() it */
 void ed_replace(int y0, int x0, int y1, int x1, const char *s);
-int ed_modcount(void);                                /* bumps on every edit */
+int ed_modcount(void);                                /* bumps on every edit; per buffer */
 int ed_find_file(const char *path);                   /* open/switch to a file */
 void ed_buf_append(const char *name, const char *text); /* no buffer switch */
 void ed_buf_set(const char *name, const char *text);
