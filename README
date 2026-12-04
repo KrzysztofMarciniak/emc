@@ -1,143 +1,138 @@
-emc - tiny emacs - like terminal editor.core in C89,
-    every command is a C script JIT - compiled at startup with libtcc.
+emc - tiny emacs-like terminal editor. core in C89, every command is a
+C script JIT-compiled at startup with libtcc.
 
-                                      BUILD(make) needs : tcc,
-    libtcc dev files,
-    libc headers
+BUILD (make)
+    needs: tcc, libtcc dev files, libc headers
 
-        make sudo make install(PREFIX = / usr / local)
+    make
+    sudo make install        (PREFIX=/usr/local)
 
-            binary
-    : $(PREFIX) /
-      bin / emc scripts : $(PREFIX) / share /
-                          emc                          /*.c
-                         
-                       BUILD (manual, no make)
-                           1. find the dir holding libtcc1.a:
-                                find / -name libtcc1.a 2>/dev/null
-                           2. compile (TCC_LIBDIR is optional, see EMC_TCC below):
-                                cc -std=c89 -O2 \
-                                   -DEMC_DIR='"/usr/local/share/emc"' \
-                                   -DTCC_LIBDIR='"/usr/lib/tcc"' \
-                                   -Isrc -o emc src/*.c src/api/*.c -ltcc -ldl
-                         
-                              add -L/path -I/path if libtcc.h / libtcc.so are not in default dirs.
-                         
-                           3. install:
-                                mkdir -p /usr/local/share/emc
-                                cp scripts/*.c /usr/local/share/emc/
-                                cp emc /usr/local/bin/
-                           run without installing:
-                                EMC_DIR=$PWD/scripts ./emc [file]
-                         
-                       RUN
-                           emc [file]
-                         
-                           env EMC_DIR   script dir override (default: compiled in)
-                           env EMC_TCC   dir containing libtcc1.a ("libtcc1.a not found");
-                                         make autodetects it; override with make TCCLIB=/dir
-                         
-                       STARTUP
-                           0. before the terminal goes raw, emc compiles two tiny test snippets
-                              (plain + #include <string.h>) and checks entrypoint.c is readable.
-                              on failure it prints why on stderr and exits.
-                              C-\ always exits the editor, even if no script loaded.
-                           1. core loads  $EMC_DIR/entrypoint.c  and calls init()
-                           2. entrypoint.c loads the others with ed_load(); each binds keys
-                           3. ~/.emc.c (if present) is loaded last; its binds override the rest
-                           4. no file argument: *homepage* is shown. *scratch* always exists.
-                         
-                       KEYS
-                           C-f C-b C-n C-p C-a C-e M-f M-b M-< M-> C-v M-v C-l   movement
-                           C-d DEL RET TAB                                        editing
-                           C-k C-y C-@ C-w M-w C-g                                kill/mark/region
-                           C-s                                                    search
-                           selection: C-@ sets the mark; mark..cursor is highlighted. C-w / M-w
-                                    cut / copy it, C-g clears. shift+arrows select too (any
-                                    other key ends that selection).
-                           C-x z    zoom: current window fills the screen (toggle; switching,
-                                    splitting or closing windows un-zooms)
-                           C-x c    center mode (toggle): cursor line stays in the middle
-                           C-x C-f  open file (one buffer per file)    C-x C-s  save
-                                    a directory opens a buffer with its filenames (dirs end in
-                                    '/'); RET on a line opens that entry, ../ goes up
-                           C-x b    switch buffer (RET = previous)     C-x k    kill buffer
-                           C-x C-b  list buffers                       C-x C-c  quit
-                           M-x      run a named command (also: zoom-window, center-mode) (RET alone lists
-                         them in *Commands*)                          TAB      in any prompt with completion (find file, buffers,
-                         M-x, load):                          extends to the common prefix, lists matches in the modeline                          prompt
-                         editing: C-u clear line, C-w delete word/path part, C-g cancel                          C-x 2    split
-                         window, stacked (horizontal split)                          C-x 3    split window, side by side (vertical
-                         split)                          C-x o    other window        C-x 0  close this window                          C-x 1    keep only
-                         this window                          M-x shell, C-c s   shell in the *shell* buffer. RET runs the last
-                         line,                          TAB completes files, C-c C-c interrupts. plain pipe, no curses apps                          M-!
-                         run one shell command (output in message line or a window)                          LSP (clangd, starts
-                         by itself on .c/.h/.cpp files, see scripts/lsp.c):                          M-. definition   M-, back                          M-?
-                         references   M-/ complete at point                          TAB completes after a name, '.', '->' or '::'
-                         (once clangd is up),                          anywhere else it inserts a tab; several matches extend to
-                         the                          common prefix and are listed in the message line                          C-c h hover   C-c H hover
-                         window   C-c r rename   C-c f format                          C-c d diagnostics list   C-c n / C-c p next
-                         / previous diagnostic                          M-RET (or RET) on a line of *references* / *diagnostics*
-                         visits it                          errors are underlined in red, warnings yellow; the one under the
-                             cursor is shown in the message line. EMC_CLANGD="clangd --flag" sets the
-                             command, EMC_LSP=0 turns auto-start off, M-x lsp-start|stop|restart|status
-                             formatting uses the project's .clang-format (emc never creates one);
-                             EMC_AUTOFORMAT=1 or M-x lsp-autoformat formats after 2s without typing
-                           M-:      eval a C snippet     C-x C-e  eval current line as C
-                           C-x C-l  load a script file, runs its init()
-                         
-                       ADD A COMMAND ON THE FLY
-                           1. write test.c anywhere:
-                         
-                                static void say_hello(void) { ed_msg("hello"); }
-                         
-                                void init(void)
-                                {
-                                    ed_defun("say-hello", say_hello);   /* M-x say-hello    */
-                          ed_bind(CX('h'), say_hello); /* optional: C-x h  */
-}
+    binary:  $(PREFIX)/bin/emc
+    scripts: $(PREFIX)/share/emc/*.c
 
-2. in emc : C - x C -
-            l test.c RET(compiles + runs init()) 3. call it : M - x say -
-            hello RET(or C - x h)
+BUILD (manual, no make)
+    1. find the dir holding libtcc1.a:
+         find / -name libtcc1.a 2>/dev/null
+    2. compile (TCC_LIBDIR is optional, see EMC_TCC below):
+         cc -std=c89 -O2 \
+            -DEMC_DIR='"/usr/local/share/emc"' \
+            -DTCC_LIBDIR='"/usr/lib/tcc"' \
+            -Isrc -o emc src/*.c src/api/*.c -ltcc -ldl
 
-                edit test.c,
-    C - x C - l it again : the name / binding is replaced.one
-        - liners without a file : M -
-    : ed_msg("hi") a name without '/' is looked up in EMC_DIR first,
-    then the cwd;
-use./ test.c or an absolute path to force a location.put it in ~/
-                        .emc.c to have it at every startup.
+       add -L/path -I/path if libtcc.h / libtcc.so are not in default dirs.
 
-                        BUFFERS each buffer has name,
-    file, text, cursor,
-    modified flag.open file
-            ->new buffer named after the
-                file(name<2> if taken) open dir->buffer named dir
-        / listing the filenames,
-    one per line C - x b name->switch,
-    creating the buffer if it does not exist quit asks if any buffer is modified
-        .
+    3. install:
+         mkdir -p /usr/local/share/emc
+         cp scripts/*.c /usr/local/share/emc/
+         cp emc /usr/local/bin/
+    run without installing:
+         EMC_DIR=$PWD/scripts ./emc [file]
 
-    SCRIPTS entrypoint.c load order,
-    C - x prefix movement.c movement edit
-            .c basic
-        editing(RET opens the entry in a directory buffer) kill.c kill
-        ring(single slot),
-    mark,
-    region search.c forward search(empty input repeats last) buffer.c C - x b,
-    C - x k, C - x C - b file.c open / save / quit, opens argv[1] eval.c M - x,
-    M - :, C - x C - e,
-         C - x C
-             - l home.c * homepage * and*scratch *contents view.c zoom(C - x z),
-         center mode(C - x c)
+RUN
+    emc [file]
 
-                 emc.h the API declarations(installed next to the scripts)
+    env EMC_DIR   script dir override (default: compiled in)
+    env EMC_TCC   dir containing libtcc1.a ("libtcc1.a not found");
+                  make autodetects it; override with make TCCLIB=/dir
 
-                     CORE SOURCES src
-             / main.c startup and the key loop src
-             / core.h internal types and state;
-includes scripts / emc.h src/*.c       internals: misc (helpers), term (tty, keys), text (row
+STARTUP
+    0. before the terminal goes raw, emc compiles two tiny test snippets
+       (plain + #include <string.h>) and checks entrypoint.c is readable.
+       on failure it prints why on stderr and exits.
+       C-\ always exits the editor, even if no script loaded.
+    1. core loads  $EMC_DIR/entrypoint.c  and calls init()
+    2. entrypoint.c loads the others with ed_load(); each binds keys
+    3. ~/.emc.c (if present) is loaded last; its binds override the rest
+    4. no file argument: *homepage* is shown. *scratch* always exists.
+
+KEYS
+    C-f C-b C-n C-p C-a C-e M-f M-b M-< M-> C-v M-v C-l   movement
+    C-d DEL RET TAB                                        editing
+    C-k C-y C-@ C-w M-w C-g                                kill/mark/region
+    C-s                                                    search
+    selection: C-@ sets the mark; mark..cursor is highlighted. C-w / M-w
+             cut / copy it, C-g clears. shift+arrows select too (any
+             other key ends that selection).
+    C-x z    zoom: current window fills the screen (toggle; switching,
+             splitting or closing windows un-zooms)
+    C-x c    center mode (toggle): cursor line stays in the middle
+    C-x C-f  open file (one buffer per file)    C-x C-s  save
+             a directory opens a buffer with its filenames (dirs end in
+             '/'); RET on a line opens that entry, ../ goes up
+    C-x b    switch buffer (RET = previous)     C-x k    kill buffer
+    C-x C-b  list buffers                       C-x C-c  quit
+    M-x      run a named command (also: zoom-window, center-mode) (RET alone lists them in *Commands*)
+    TAB      in any prompt with completion (find file, buffers, M-x, load):
+             extends to the common prefix, lists matches in the modeline
+             prompt editing: C-u clear line, C-w delete word/path part, C-g cancel
+    C-x 2    split window, stacked (horizontal split)
+    C-x 3    split window, side by side (vertical split)
+    C-x o    other window        C-x 0  close this window
+    C-x 1    keep only this window
+    M-x shell, C-c s   shell in the *shell* buffer. RET runs the last line,
+             TAB completes files, C-c C-c interrupts. plain pipe, no curses apps
+    M-!      run one shell command (output in message line or a window)
+    LSP (clangd, starts by itself on .c/.h/.cpp files, see scripts/lsp.c):
+      M-. definition   M-, back   M-? references   M-/ complete at point
+      TAB completes after a name, '.', '->' or '::' (once clangd is up),
+          anywhere else it inserts a tab; several matches extend to the
+          common prefix and are listed in the message line
+      C-c h hover   C-c H hover window   C-c r rename   C-c f format
+      C-c d diagnostics list   C-c n / C-c p next / previous diagnostic
+      M-RET (or RET) on a line of *references* / *diagnostics* visits it
+      errors are underlined in red, warnings yellow; the one under the
+      cursor is shown in the message line. EMC_CLANGD="clangd --flag" sets the
+      command, EMC_LSP=0 turns auto-start off, M-x lsp-start|stop|restart|status
+      formatting uses the project's .clang-format (emc never creates one);
+      EMC_AUTOFORMAT=1 or M-x lsp-autoformat formats after 2s without typing
+    M-:      eval a C snippet     C-x C-e  eval current line as C
+    C-x C-l  load a script file, runs its init()
+
+ADD A COMMAND ON THE FLY
+    1. write test.c anywhere:
+
+         static void say_hello(void) { ed_msg("hello"); }
+
+         void init(void)
+         {
+             ed_defun("say-hello", say_hello);   /* M-x say-hello    */
+             ed_bind(CX('h'), say_hello);        /* optional: C-x h  */
+         }
+
+    2. in emc:  C-x C-l  test.c  RET     (compiles + runs init())
+    3. call it: M-x  say-hello  RET      (or C-x h)
+
+    edit test.c, C-x C-l it again: the name/binding is replaced.
+    one-liners without a file: M-: ed_msg("hi")
+    a name without '/' is looked up in EMC_DIR first, then the cwd;
+    use ./test.c or an absolute path to force a location.
+    put it in ~/.emc.c to have it at every startup.
+
+BUFFERS
+    each buffer has name, file, text, cursor, modified flag.
+    open file  -> new buffer named after the file (name<2> if taken)
+    open dir   -> buffer named dir/ listing the filenames, one per line
+    C-x b name -> switch, creating the buffer if it does not exist
+    quit asks if any buffer is modified.
+
+SCRIPTS
+    entrypoint.c  load order, C-x prefix
+    movement.c    movement
+    edit.c        basic editing (RET opens the entry in a directory buffer)
+    kill.c        kill ring (single slot), mark, region
+    search.c      forward search (empty input repeats last)
+    buffer.c      C-x b, C-x k, C-x C-b
+    file.c        open/save/quit, opens argv[1]
+    eval.c        M-x, M-:, C-x C-e, C-x C-l
+    home.c        *homepage* and *scratch* contents
+    view.c        zoom (C-x z), center mode (C-x c)
+
+    emc.h         the API declarations (installed next to the scripts)
+
+CORE SOURCES
+    src/main.c    startup and the key loop
+    src/core.h    internal types and state; includes scripts/emc.h
+    src/*.c       internals: misc (helpers), term (tty, keys), text (row
                   edits), bufs, window, screen, files, complete, jit, state
     src/api/      the script API, one ed_*() function per file
 
