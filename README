@@ -88,6 +88,18 @@ KEYS
     M-:      eval a C snippet     C-x C-e  eval current line as C
     C-x C-l  load a script file, runs its init()
 
+FT  (scripts/ft.c, root = $FT_ROOT, default ~/notes)
+    unlike org-mode (one big outline file, stars for depth), ft-mode keeps
+    one file per heading and uses the directory tree as the outline, so mv,
+    grep, find and git are the tools. use it by keeping notes under
+    $FT_ROOT: C-c w to create a node, C-c t to mark TODO, C-c a to list them.
+    the directory tree is the outline: a leaf is a file, a node with
+    children is a directory whose own text is in its 'index' file.
+    a node = "key: value" lines, blank line, body (title, state, tags).
+    C-c o  ft-open      open root          C-c w  ft-new  (a/b/name, a/b/ = dir)
+    C-c t  ft-todo      cycle state        C-c a  ft-agenda (RET visits)
+    C-c m  ft-refile    mv to dir          C-c x  ft-archive (to root/.archive/)
+
 ADD A COMMAND ON THE FLY
     1. write test.c anywhere:
 
@@ -126,6 +138,7 @@ SCRIPTS
     eval.c        M-x, M-:, C-x C-e, C-x C-l
     home.c        *homepage* and *scratch* contents
     view.c        zoom (C-x z), center mode (C-x c)
+    ft.c          ft-mode: tree of plain files as an outline (see FT)
 
     emc.h         the API declarations (installed next to the scripts)
 

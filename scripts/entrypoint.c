@@ -17,5 +17,6 @@ void init(void)
     ed_load("eval.c");
     ed_load("shell.c");
     ed_load("lsp.c");
+    ed_load("ft.c");
     ed_load("home.c");
 }
