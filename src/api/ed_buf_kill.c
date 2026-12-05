@@ -24,6 +24,13 @@ int ed_buf_kill(const char *name)
         t++;
     }
     nspans = t;
+    for (j = 0, t = 0; j < nvirts; j++) {
+        if (virts[j].buf == i) { free(virts[j].text); continue; }
+        virts[t] = virts[j];
+        if (virts[t].buf > i) virts[t].buf--;
+        t++;
+    }
+    nvirts = t;
     for (j = 0; j < MAXWIN; j++) {
         if (!wins[j].used) continue;
         if (wins[j].buf == i) { wins[j].buf = curbuf; wins[j].cx = wins[j].cy = wins[j].roff = wins[j].coff = 0; }

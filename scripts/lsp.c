@@ -7,7 +7,11 @@
  *   C-c r    rename symbol           C-c f    format buffer
  *   C-c d    list diagnostics        C-c n/p  next / previous diagnostic
  *   M-RET    visit line in *references* / *diagnostics*
- *   M-x lsp-start | lsp-stop | lsp-restart | lsp-status | lsp-autoformat
+ *   M-x lsp-start | lsp-stop | lsp-restart | lsp-status | lsp-autoformat | lsp-hints
+ *
+ * parameter names are shown in front of call arguments as virtual text,
+ * strcpy(dst: p, src: s), taken from clangd inlay hints (lsp-hints toggles,
+ * EMC_HINTS=0 starts with them off). only the hints near the cursor are asked for.
  *
  * clangd starts by itself when a C/C++ file is current (EMC_LSP=0 disables).
  * EMC_CLANGD overrides the command, e.g. "clangd --background-index".
@@ -32,7 +36,8 @@
 #include <sys/wait.h>
 
 #define TAG 7
-enum { K_INIT = 1, K_DEF, K_HOVER, K_HOVERBUF, K_REFS, K_COMP, K_RENAME, K_FORMAT, K_AUTOFORMAT };
+#define HTAG 8
+enum { K_INIT = 1, K_DEF, K_HOVER, K_HOVERBUF, K_REFS, K_COMP, K_RENAME, K_FORMAT, K_AUTOFORMAT, K_HINTS };
 enum { NPEND = 32, NDOCS = 64, NJUMP = 32, NITEMS = 256, NDIAG = 256, NREFS = 300 };
 
 /* ---------- string builder ---------- */
@@ -332,11 +337,11 @@ static int cur_path(char *out, int size)
 
 typedef struct { int id, kind, y, x, mod; char *path; } Pend;
 typedef struct { int y0, x0, y1, x1, sev; char msg[200]; } Diag;
-typedef struct { char *path; int version, mod, ndiag; Diag *diag; } Doc;
+typedef struct { char *path; int version, mod, ndiag; Diag *diag; int hsent, hmod, hy; } Doc;
 typedef struct { char *path; int y, x; } Jump;
 
 static int spid, rfd = -1, wfd = -1, ready, tried, nextid = 1, registered;
-static int autoformat_on, autoformat_init;
+static int autoformat_on, autoformat_init, hints_on = 1, nhints;
 static char *inb, *outb;
 static int inn, incap, outn, outcap;
 static Pend pend[NPEND];
@@ -1076,6 +1081,48 @@ static void maybe_autoformat(void)
 
 /* ---------- responses ---------- */
 
+/* label is a string or a list of parts with "value"; "dst:" shows as "dst: " */
+static void hint_text(J *lab, char *out, int size)
+{
+        int i, n = 0, k;
+        const char *v;
+        if (lab && lab->t == 's') {
+                snprintf(out, (size_t)size, "%s", lab->s);
+        } else {
+                out[0] = 0;
+                for (i = 0; i < jlen(lab); i++) {
+                        v = jstrv(jget(jat(lab, i), "value"));
+                        k = (int)strlen(v);
+                        if (n + k >= size) break;
+                        memcpy(out + n, v, (size_t)k);
+                        n += k;
+                        out[n] = 0;
+                }
+        }
+        n = (int)strlen(out);
+        if (n > 0 && out[n - 1] == ':' && n + 1 < size) { out[n] = ' '; out[n + 1] = 0; }
+}
+
+/* only parameter-name hints (kind 2); type hints (kind 1) are left out */
+static void apply_hints(J *res)
+{
+        char t[96];
+        J *h, *pos;
+        int k, n = jlen(res), y;
+        ed_virt_clear(HTAG);
+        nhints = 0;
+        for (k = 0; k < n; k++) {
+                h = jat(res, k);
+                if (jint(jget(h, "kind"), 0) != 2) continue;
+                pos = jget(h, "position");
+                y = jint(jget(pos, "line"), -1);
+                hint_text(jget(h, "label"), t, sizeof t);
+                if (y < 0 || !t[0]) continue;
+                ed_virt_add(HTAG, y, jint(jget(pos, "character"), 0), t, "2;3");
+                nhints++;
+        }
+}
+
 static void on_response(Pend *p, J *res, J *err)
 {
         char path[pmax], rel[pmax], src[256], m[pmax + 400];
@@ -1083,6 +1130,14 @@ static void on_response(Pend *p, J *res, J *err)
         SB b;
 
         if (err) {
+                if (p->kind == K_HINTS) {       /* quiet; no support = stop asking */
+                        int code = jint(jget(err, "code"), 0);
+                        i = p->path ? find_doc(p->path) : -1;
+                        if (code == -32601) hints_on = 0;       /* method not found */
+                        else if (i >= 0 && (code == -32801 || code == -32800 || code == -32802))
+                                docs[i].hsent = 0;              /* cancelled: ask again */
+                        return;
+                }
                 if (p->kind != K_AUTOFORMAT) {
                         snprintf(m, sizeof m, "lsp: %s", jstrv(jget(err, "message")));
                         ed_msg(m);
@@ -1139,6 +1194,14 @@ static void on_response(Pend *p, J *res, J *err)
                 } else {
                         ed_msg("lsp: already formatted");
                 }
+                break;
+        case K_HINTS:
+                if (!pend_ok(p, 0)) {           /* buffer moved on: ask again later */
+                        i = p->path ? find_doc(p->path) : -1;
+                        if (i >= 0) docs[i].hsent = 0;
+                        break;
+                }
+                apply_hints(res);
                 break;
         case K_AUTOFORMAT:
                 if (!pend_ok(p, 0) || cursor_at_space()) break;
@@ -1271,6 +1334,7 @@ static void server_gone(const char *why)
         outb = NULL; outn = outcap = 0;
         reset_docs();
         ed_hl_clear(TAG);
+        ed_virt_clear(HTAG);
         if (why) ed_msg(why);
         else ed_msg(was_ready ? "lsp: server exited" : "lsp: clangd failed to start (install it or set EMC_CLANGD)");
 }
@@ -1324,11 +1388,38 @@ static int server_start(void)
         sb_s(&p, ",\"capabilities\":{\"offsetEncoding\":[\"utf-8\"],\"general\":{\"positionEncodings\":[\"utf-8\"]},"
                  "\"textDocument\":{\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},"
                  "\"completion\":{\"completionItem\":{\"snippetSupport\":true}},"
-                 "\"definition\":{},\"references\":{},\"rename\":{},\"formatting\":{}}}}");
+                 "\"definition\":{},\"references\":{},\"rename\":{},\"formatting\":{},\"inlayHint\":{}}}}");
         request("initialize", p.p, K_INIT);
         free(p.p);
         free(uri);
         return 1;
+}
+
+/* ---------- parameter-name hints ---------- */
+
+static void request_hints(int ci)
+{
+        Doc *dc = &docs[ci];
+        char *p, ex[200];
+        int y = ed_y(), r = ed_rows(), y0, y1;
+        if (!hints_on) return;
+        if (dc->hsent && dc->hmod == ed_modcount() && (ed_lines() <= 4001 || abs(y - dc->hy) <= r)) return;
+        y0 = 0;                                 /* every call in the file ... */
+        y1 = ed_lines() - 1;
+        if (y1 > 4000) {                        /* ... unless it is huge */
+                y0 = y - 2 * r;
+                y1 = y + 2 * r;
+                if (y0 < 0) y0 = 0;
+                if (y1 > ed_lines() - 1) y1 = ed_lines() - 1;
+        }
+        snprintf(ex, sizeof ex, ",\"range\":{\"start\":{\"line\":%d,\"character\":0},"
+                 "\"end\":{\"line\":%d,\"character\":%d}}", y0, y1, ed_line_len(y1));
+        p = doc_params(dc->path, ex);
+        request("textDocument/inlayHint", p, K_HINTS);
+        free(p);
+        dc->hsent = 1;
+        dc->hmod = ed_modcount();
+        dc->hy = y;
 }
 
 /* ---------- idle: start, sync, highlight, show diagnostic ---------- */
@@ -1356,6 +1447,7 @@ static void idle(void)
         if (ci >= 0) maybe_autoformat();
         if (ci != hl_doc || hl_gen != diag_gen) rehighlight(ci);
         if (ci < 0) return;
+        request_hints(ci);
         y = ed_y();
         x = ed_x();
         k = diag_at(&docs[ci], y, x);
@@ -1516,13 +1608,22 @@ static void lsp_restart(void)
         if (server_start()) ed_msg("lsp: restarting clangd...");
 }
 
+static void lsp_hints(void)
+{
+        int i;
+        hints_on = !hints_on;
+        for (i = 0; i < ndocs; i++) docs[i].hsent = 0;
+        if (!hints_on) ed_virt_clear(HTAG);
+        ed_msg(hints_on ? "lsp: parameter hints on" : "lsp: parameter hints off");
+}
+
 static void lsp_status(void)
 {
         char m[200];
         int ci = cur_doc();
-        snprintf(m, sizeof m, "lsp: %s, %d doc(s), %d diag(s), autoformat=%s",
+        snprintf(m, sizeof m, "lsp: %s, %d doc(s), %d diag(s), hints=%s/%d, autoformat=%s",
                  ready ? "ready" : spid ? "starting" : "stopped",
-                 ndocs, ci >= 0 ? docs[ci].ndiag : 0,
+                 ndocs, ci >= 0 ? docs[ci].ndiag : 0, hints_on ? "on" : "off", nhints,
                  autoformat_enabled() ? "on" : "off");
         ed_msg(m);
 }
@@ -1530,6 +1631,7 @@ static void lsp_status(void)
 void init(void)
 {
         pmax = ed_get_max_path_length();
+        if (getenv("EMC_HINTS") && !strcmp(getenv("EMC_HINTS"), "0")) hints_on = 0;
         ed_bind(M('.'), lsp_def);
         ed_bind(M(','), jump_back);
         ed_bind(M('?'), lsp_refs);
@@ -1543,6 +1645,8 @@ void init(void)
         ed_bind(CC('n'), lsp_next);
         ed_bind(CC('p'), lsp_prev);
         ed_bind(M(13), visit);
+        ed_select_mode_set("*references*", 1);
+        ed_select_mode_set("*diagnostics*", 1);
         ed_bind_buf("*references*", C('m'), visit);
         ed_bind_buf("*diagnostics*", C('m'), visit);
         ed_defun("lsp-definition", lsp_def);
@@ -1562,5 +1666,6 @@ void init(void)
         ed_defun("lsp-stop", lsp_stop);
         ed_defun("lsp-restart", lsp_restart);
         ed_defun("lsp-status", lsp_status);
+        ed_defun("lsp-hints", lsp_hints);
         ed_idle(idle);
 }

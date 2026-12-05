@@ -337,6 +337,7 @@ void init(void)
     ed_bind(CC('a'), ft_agenda);
     ed_bind(CC('m'), ft_refile);
     ed_bind(CC('x'), ft_archive);
+    ed_select_mode_set(AGENDA, 1);
     ed_bind_buf(AGENDA, C('m'), agenda_visit);
     ed_bind_buf(AGENDA, C('j'), agenda_visit);
 }

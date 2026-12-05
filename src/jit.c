@@ -59,7 +59,10 @@ int run_src(const char *src, const char *entry, const char *file)
     EXPORT(ed_bind_buf); EXPORT(ed_buf_append); EXPORT(ed_buf_set);
     EXPORT(ed_find_file);
     EXPORT(ed_mark_set); EXPORT(ed_mark_clear); EXPORT(ed_mark_y); EXPORT(ed_mark_x);
-    EXPORT(ed_zoom_get); EXPORT(ed_zoom_set); EXPORT(ed_center_get); EXPORT(ed_center_set);
+    EXPORT(ed_zoom_get); EXPORT(ed_zoom_set); EXPORT(ed_center_cursor_get); EXPORT(ed_center_cursor_set);
+    EXPORT(ed_center_text_get); EXPORT(ed_center_text_set);
+    EXPORT(ed_select_mode_get); EXPORT(ed_select_mode_set);
+    EXPORT(ed_virt_add); EXPORT(ed_virt_clear);
     EXPORT(ed_defun); EXPORT(ed_call); EXPORT(ed_cmd_count); EXPORT(ed_cmd_name);
     EXPORT(ed_get_max_buffer_length_name); EXPORT(ed_get_max_filename_length);
     EXPORT(ed_get_max_path_length);

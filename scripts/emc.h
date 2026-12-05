@@ -114,11 +114,28 @@ void ed_mark_clear(void);
 int ed_mark_y(void);
 int ed_mark_x(void);
 
-/* zoom: the current window fills the screen. center: the cursor line stays
- * in the middle of the window. */
+/* zoom: the current window fills the screen. center-cursor: the cursor line
+ * stays in the middle of the window. center-text: the current buffer is drawn
+ * width columns wide, with blank margins on both sides (0 = off); it is a
+ * per-buffer setting. */
 int ed_zoom_get(void);
 void ed_zoom_set(int on);
-int ed_center_get(void);
-void ed_center_set(int on);
+int ed_center_cursor_get(void);
+void ed_center_cursor_set(int on);
+int ed_center_text_get(void);
+void ed_center_text_set(int width);
+
+/* select mode, for menu-like buffers (by name, the buffer need not exist
+ * yet): the whole cursor line is highlighted and follows the cursor. */
+void ed_select_mode_set(const char *buf, int on);
+int ed_select_mode_get(const char *buf);
+
+/* virtual text: shown in front of byte column x of line y in the current
+ * buffer, but not part of it (no cursor stop, never saved). for hints such
+ * as parameter names:  strcpy(dst: p, src: s).  sgr like ed_hl_add, NULL =
+ * dim italic. tag < 0 clears every virtual text in the buffer. positions
+ * do not follow edits: the script that adds them refreshes them. */
+void ed_virt_add(int tag, int y, int x, const char *text, const char *sgr);
+void ed_virt_clear(int tag);
 
 #endif

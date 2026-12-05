@@ -34,10 +34,11 @@ typedef struct { int key, base; } Prefix;
 typedef struct {
     char name[64], fname[256];
     Row *rows;
-    int nrows, cx, cy, roff, coff, dirty, modcount;
+    int nrows, cx, cy, roff, coff, dirty, modcount, ctext_w;
 } Buffer;
 typedef struct { char name[48]; void (*fn)(void); } Cmd;
 typedef struct { int buf, tag, y, x0, x1; char sgr[16]; } Span;
+typedef struct { int buf, tag, y, x; char *text; char sgr[16]; } Virt;
 typedef struct { int fd; void (*fn)(int); } Watch;
 typedef struct Node Node;
 struct Node { Node *a, *b, *par; int vert, win, y, x, h, w; };
@@ -51,6 +52,9 @@ typedef struct { char buf[64]; int key; void (*fn)(void); } BBind;
 #define MAXSPAN 4096
 #define MAXWIN 16
 #define MAXBB 64
+#define MAXVIRT 4096
+#define MAXSEL 32
+#define VIRTSP 100                      /* cell.sp <= -VIRTSP: virt index -sp-VIRTSP */
 #define MAXPATH 4096
 #define SELKEY 3000                     /* shifted arrows: SELKEY + plain key */
 
@@ -89,7 +93,11 @@ extern int gcap;
 extern BBind bbinds[MAXBB];
 extern int nbb;
 extern int markbuf, mky, mkx, shiftmark;
-extern int centermode, zoomwin;
+extern int center_cursor, zoomwin;
+extern Virt *virts;
+extern int nvirts, capvirts;
+extern char selnames[MAXSEL][64];
+extern int nsel;
 
 /* ---------- internal functions ---------- */
 void raw_off(void);

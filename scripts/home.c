@@ -1,12 +1,148 @@
+/* home.c - *homepage*: a menu of commands. up/down (or j/k, C-n/C-p) move
+ * between entries, RET runs the highlighted one. M-x homepage comes back. */
 #include "emc.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
+#define HOME "*homepage*"
+#define MAXITEM 128
+
+/* label NULL: a section title (in keys). cmd: command run by name;
+ * fn: used when there is no command. */
+typedef struct { const char *label, *keys, *cmd; void (*fn)(void); } Item;
+
+static void open_scratch(void) { ed_buf_switch("*scratch*"); }
+static void open_scripts(void)
+{
+    const char *d = getenv("EMC_DIR");
+    ed_find_file(d ? d : "/usr/local/share/emc");
+}
+static void open_config(void) { ed_find_file("~/.emc.c"); }
+
+static const Item items[] = {
+    { NULL, "GET STARTED", NULL, NULL },
+    { "Find file",              "C-x C-f",   "find-file", NULL },
+    { "Switch buffer",          "C-x b",     "switch-to-buffer", NULL },
+    { "Save buffer",            "C-x C-s",   "save-buffer", NULL },
+    { "Run a command",          "M-x",       "execute-command", NULL },
+    { "Evaluate C code",        "M-:",       "eval-expression", NULL },
+    { "Evaluate current line",  "C-x C-e",   "eval-line", NULL },
+    { "Load a C script",        "C-x C-l",   "load-script", NULL },
+    { "Open shell",             "M-x shell", "shell", NULL },
+
+    { NULL, "FILES & BUFFERS", NULL, NULL },
+    { "List buffers",           "C-x C-b",   "list-buffers", NULL },
+    { "Kill buffer",            "C-x k",     "kill-buffer", NULL },
+    { "Open scratch buffer",    "",          NULL, open_scratch },
+
+    { NULL, "WINDOWS", NULL, NULL },
+    { "Split horizontally",     "C-x 2",     "split-window-below", NULL },
+    { "Split vertically",       "C-x 3",     "split-window-right", NULL },
+    { "Other window",           "C-x o",     "other-window", NULL },
+    { "Close window",           "C-x 0",     "delete-window", NULL },
+    { "Keep only current window", "C-x 1",   "delete-other-windows", NULL },
+    { "Zoom window",            "C-x z",     "zoom-window", NULL },
+    { "Center cursor",          "C-x c",     "center-cursor", NULL },
+    { "Center text",            "C-x t",     "center-text", NULL },
+    { "Center text width...",   "",          "center-text-width", NULL },
+
+    { NULL, "CODE NAVIGATION (clangd)", NULL, NULL },
+    { "Go to definition",       "M-.",       "lsp-definition", NULL },
+    { "Jump back",              "M-,",       "lsp-back", NULL },
+    { "Find references",        "M-?",       "lsp-references", NULL },
+    { "Complete symbol",        "M-/",       "lsp-complete", NULL },
+    { "Hover",                  "C-c h",     "lsp-hover", NULL },
+    { "Rename",                 "C-c r",     "lsp-rename", NULL },
+    { "Format",                 "C-c f",     "lsp-format", NULL },
+    { "Diagnostics",            "C-c d",     "lsp-diagnostics", NULL },
+    { "Parameter hints on/off", "",          "lsp-hints", NULL },
+    { "LSP status",             "",          "lsp-status", NULL },
+
+    { NULL, "SELECTION & EDITING", NULL, NULL },
+    { "Set mark",               "C-@",       "set-mark", NULL },
+    { "Cut region",             "C-w",       "kill-region", NULL },
+    { "Copy region",            "M-w",       "copy-region", NULL },
+    { "Yank",                   "C-y",       "yank", NULL },
+    { "Cancel selection",       "C-g",       "keyboard-quit", NULL },
+    { "Search",                 "C-s",       "search-forward", NULL },
+
+    { NULL, "SHELL", NULL, NULL },
+    { "Run a shell command",    "M-!",       "shell-command", NULL },
+    { "Interactive shell buffer", "C-c s",   "shell", NULL },
+
+    { NULL, "FT (notes outline)", NULL, NULL },
+    { "Open notes root",        "C-c o",     "ft-open", NULL },
+    { "New node",               "C-c w",     "ft-new", NULL },
+    { "Cycle TODO / DONE",      "C-c t",     "ft-todo", NULL },
+    { "Agenda",                 "C-c a",     "ft-agenda", NULL },
+    { "Refile node",            "C-c m",     "ft-refile", NULL },
+    { "Archive node",           "C-c x",     "ft-archive", NULL },
+
+    { NULL, "CONFIG & SCRIPTS", NULL, NULL },
+    { "Open emc scripts (/usr/local/share/emc)", "", NULL, open_scripts },
+    { "Open user config (~/.emc.c)", "",     NULL, open_config },
+
+    { NULL, "HELP", NULL, NULL },
+    { "Quit",                   "C-x C-c",   "save-buffers-kill-emacs", NULL }
+};
+#define NITEMS ((int)(sizeof items / sizeof items[0]))
+
+static int item_row[MAXITEM];           /* line of each item, -1 for titles */
+
+static int item_at(int y)
+{
+    int i;
+    for (i = 0; i < NITEMS; i++)
+        if (item_row[i] == y) return i;
+    return -1;
+}
+
+static void goto_row(int y) { ed_goto(y, 4); }
+
+static void next_item(void)
+{
+    int i, y = ed_y(), first = -1;
+    for (i = 0; i < NITEMS; i++) {
+        if (item_row[i] < 0) continue;
+        if (first < 0) first = item_row[i];
+        if (item_row[i] > y) { goto_row(item_row[i]); return; }
+    }
+    if (first >= 0) goto_row(first);
+}
+
+static void prev_item(void)
+{
+    int i, y = ed_y(), best = -1, last = -1;
+    for (i = 0; i < NITEMS; i++) {
+        if (item_row[i] < 0) continue;
+        last = item_row[i];
+        if (item_row[i] < y) best = item_row[i];
+    }
+    goto_row(best >= 0 ? best : last);
+}
+
+static void run_item(void)
+{
+    int i = item_at(ed_y());
+    if (i < 0) return;
+    if (items[i].cmd) {
+        if (!ed_call(items[i].cmd)) ed_msg("no such command");
+    } else if (items[i].fn) {
+        items[i].fn();
+    }
+}
+
+static void open_home(void)
+{
+    ed_buf_switch(HOME);
+}
+
 void init(void)
 {
-    char cur[64];
+    char cur[64], line[160];
+    int i;
 
     static const char *welcome[] = {
         "Welcome Back!",
@@ -44,6 +180,8 @@ void init(void)
         "valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes <bin>"
     };
 
+
+
     snprintf(cur, sizeof cur, "%s", ed_buf_cur());
 
     srand((unsigned int)time(NULL));
@@ -55,7 +193,7 @@ void init(void)
     );
     ed_set_modified(0);
 
-    ed_buf_switch("*homepage*");
+    ed_buf_switch(HOME);
 
     ed_insert(
 "\n"
@@ -74,63 +212,26 @@ void init(void)
 "    "
     );
 
-    ed_insert(welcome[rand() %
-        (sizeof welcome / sizeof welcome[0])]);
-
+    ed_insert(welcome[rand() % (sizeof welcome / sizeof welcome[0])]);
     ed_insert("\n\n    ");
+    ed_insert(taglines[rand() % (sizeof taglines / sizeof taglines[0])]);
+    ed_insert("\n");
 
-    ed_insert(taglines[rand() %
-        (sizeof taglines / sizeof taglines[0])]);
+    for (i = 0; i < NITEMS; i++) {
+        if (!items[i].label) {
+            item_row[i] = -1;
+            snprintf(line, sizeof line, "\n    %s\n    ----------------------------\n", items[i].keys);
+        } else {
+            item_row[i] = ed_y();
+            snprintf(line, sizeof line, "      %-26s %s\n", items[i].label, items[i].keys);
+        }
+        ed_insert(line);
+    }
 
     ed_insert(
 "\n"
-"\n"
-"    +--------------------------------------------------+\n"
-"\n"
-"    GET STARTED\n"
-"    -----------\n"
-"\n"
-"      C-x C-f    Find file\n"
-"      C-x b      Switch buffer\n"
-"      C-x C-s    Save buffer\n"
-"      M-x        Run a command\n"
-"      M-:        Evaluate C code\n"
-"      C-x C-l    Load a C script\n"
-"      M-x shell  Open shell\n"
-"\n"
-"    FILES & BUFFERS\n"
-"    ---------------\n"
-"\n"
-"      C-x C-f    Open file or directory\n"
-"      C-x C-b    List buffers\n"
-"      C-x b      Switch buffer (RET = previous)\n"
-"      C-x k      Kill buffer\n"
-"\n"
-"    WINDOWS\n"
-"    -------\n"
-"\n"
-"      C-x 2      Split horizontally\n"
-"      C-x 3      Split vertically\n"
-"      C-x o      Other window\n"
-"      C-x 0      Close window\n"
-"      C-x 1      Keep only current window\n"
-"      C-x z      Zoom window\n"
-"      C-x c      Center mode\n"
-"\n"
-"    CODE NAVIGATION (clangd)\n"
-"    ------------------------\n"
-"\n"
-"      M-.        Go to definition\n"
-"      M-,        Jump back\n"
-"      M-?        Find references\n"
-"      M-/        Complete symbol\n"
-"      C-c h      Hover\n"
-"      C-c r      Rename\n"
-"      C-c f      Format\n"
-"      C-c d      Diagnostics\n"
-"\n"
 "    C SCRIPTING\n"
-"    -----------\n"
+"    ----------------------------\n"
 "\n"
 "      Evaluate a snippet directly:\n"
 "\n"
@@ -157,38 +258,25 @@ void init(void)
 "      Reload the script to replace its command.\n"
 "      Put personal commands in ~/.emc.c.\n"
 "\n"
-"    SELECTION & EDITING\n"
-"    -------------------\n"
-"\n"
-"      C-@        Set mark\n"
-"      C-w        Cut region\n"
-"      M-w        Copy region\n"
-"      C-y        Yank\n"
-"      C-g        Cancel selection\n"
-"      C-s        Search\n"
-"      TAB        Complete prompts\n"
-"\n"
-"    SHELL\n"
-"    -----\n"
-"\n"
-"      M-!        Run a shell command\n"
-"      M-x shell  Interactive shell buffer\n"
-"      C-c s      Open shell\n"
-"\n"
-"    HELP\n"
-"    ----\n"
-"\n"
-"      M-x        List available commands\n"
-"      C-x C-l    Load more C scripts\n"
-"      C-x C-c    Quit\n"
-"      C-\\        Emergency exit\n"
+"      M-x lists all commands.  C-\\ is the emergency exit.\n"
 "\n"
 "    +--------------------------------------------------+\n"
 "      Built with C89 and libtcc. Hackable by design.\n"
 "    +--------------------------------------------------+\n"
     );
 
+    ed_select_mode_set(HOME, 1);
+    ed_bind_buf(HOME, C('n'), next_item);
+    ed_bind_buf(HOME, C('p'), prev_item);
+    ed_bind_buf(HOME, 'j', next_item);
+    ed_bind_buf(HOME, 'k', prev_item);
+    ed_bind_buf(HOME, C('m'), run_item);
+    ed_bind_buf(HOME, C('j'), run_item);
+    ed_defun("homepage", open_home);
+
+    ed_center_text_set(80);             /* this buffer only */
     ed_goto(0, 0);
+    next_item();
     ed_set_modified(0);
 
     if (ed_argc() > 1)
