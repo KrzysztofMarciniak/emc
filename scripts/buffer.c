@@ -4,15 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#define MAX_LENGTH_BUFFER_NAME 128
-#define MAX_LENGTH_FILENAME 256
 static inline int ask_yes(const char *q) {
   char a[8];
   return ed_prompt(q, a, sizeof a) && (a[0] == 'y' || a[0] == 'Y');
 }
 static void switch_cmd(void) {
-  char b[MAX_LENGTH_BUFFER_NAME];
-  char pr[MAX_LENGTH_BUFFER_NAME + 32];
+  char b[ed_get_max_buffer_length_name()];
+  char pr[ed_get_max_buffer_length_name() + 32];
   const char *p = ed_buf_prev();
 
   snprintf(pr, sizeof pr, "switch to buffer (default %s): ", p[0] ? p : "none");
@@ -30,7 +28,7 @@ static void switch_cmd(void) {
 }
 
 static void kill_cmd(void) {
-  char b[MAX_LENGTH_BUFFER_NAME];
+  char b[ed_get_max_buffer_length_name()];
   bool b_modified = false;
 
   if (!ed_prompt_c("kill buffer (default current): ", b, sizeof b,
@@ -56,8 +54,8 @@ static void kill_cmd(void) {
 }
 static void list_cmd(void)
 {
-    char cur[MAX_LENGTH_BUFFER_NAME];
-    char line[MAX_LENGTH_BUFFER_NAME + MAX_LENGTH_FILENAME + 64];
+    char cur[ed_get_max_buffer_length_name()];
+    char line[ed_get_max_buffer_length_name() + ed_get_max_filename_length() + 64];
     const char *name;
     bool current, modified;
 

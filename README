@@ -17,7 +17,7 @@ BUILD (manual, no make)
          cc -std=c89 -O2 \
             -DEMC_DIR='"/usr/local/share/emc"' \
             -DTCC_LIBDIR='"/usr/lib/tcc"' \
-            -o emc main.c -ltcc -ldl
+            -Isrc -o emc src/*.c src/api/*.c -ltcc -ldl
 
        add -L/path -I/path if libtcc.h / libtcc.so are not in default dirs.
 
@@ -74,12 +74,17 @@ KEYS
     M-!      run one shell command (output in message line or a window)
     LSP (clangd, starts by itself on .c/.h/.cpp files, see scripts/lsp.c):
       M-. definition   M-, back   M-? references   M-/ complete at point
+      TAB completes after a name, '.', '->' or '::' (once clangd is up),
+          anywhere else it inserts a tab; several matches extend to the
+          common prefix and are listed in the message line
       C-c h hover   C-c H hover window   C-c r rename   C-c f format
       C-c d diagnostics list   C-c n / C-c p next / previous diagnostic
       M-RET (or RET) on a line of *references* / *diagnostics* visits it
       errors are underlined in red, warnings yellow; the one under the
       cursor is shown in the message line. EMC_CLANGD="clangd --flag" sets the
       command, EMC_LSP=0 turns auto-start off, M-x lsp-start|stop|restart|status
+      formatting uses the project's .clang-format (emc never creates one);
+      EMC_AUTOFORMAT=1 or M-x lsp-autoformat formats after 2s without typing
     M-:      eval a C snippet     C-x C-e  eval current line as C
     C-x C-l  load a script file, runs its init()
 
@@ -124,6 +129,13 @@ SCRIPTS
 
     emc.h         the API declarations (installed next to the scripts)
 
+CORE SOURCES
+    src/main.c    startup and the key loop
+    src/core.h    internal types and state; includes scripts/emc.h
+    src/*.c       internals: misc (helpers), term (tty, keys), text (row
+                  edits), bufs, window, screen, files, complete, jit, state
+    src/api/      the script API, one ed_*() function per file
+
     a script is plain C and may #include libc headers. init() is called
     after it loads. every command is registered with ed_defun().
 
@@ -142,6 +154,10 @@ API  (declared automatically in every script)
       int  ed_mark_y(void), ed_mark_x(void)         mark position, y = -1 if none
       int  ed_zoom_get(void)   void ed_zoom_set(int on)
       int  ed_center_get(void) void ed_center_set(int on)
+    limits (array sizes, NUL included; use these, not magic numbers)
+      int ed_get_max_buffer_length_name(void)   buffer name
+      int ed_get_max_filename_length(void)      what ed_file() can hold
+      int ed_get_max_path_length(void)          any absolute path
     file / state
       const char *ed_file(void)  void ed_setfile(const char *f)
       int  ed_modified(void)     void ed_set_modified(int m)
@@ -168,7 +184,8 @@ API  (declared automatically in every script)
       char *ed_text(void)                  whole buffer, malloc'd, free() it
       char *ed_range(y0, x0, y1, x1)       text between two positions, malloc'd
       void ed_replace(y0, x0, y1, x1, s)   replace a range, cursor after s
-      int  ed_line_len(int y)              int ed_modcount(void)  bumps per edit
+      int  ed_line_len(int y)              int ed_modcount(void)  bumps per edit,
+                                                                  one counter per buffer
       int  ed_find_file(path)              open or switch to a file buffer
       void ed_buf_append(name, text)       append to any buffer, no switching
       void ed_buf_set(name, text)          replace the content of any buffer
@@ -216,7 +233,7 @@ EXAMPLE  ~/.emc.c
 CLANGD / EDITORS
     every script does  #include "emc.h"  (also injected automatically, the
     include is for tooling). scripts/compile_flags.txt and compile_flags.txt
-    are picked up by clangd: open scripts/*.c or main.c and completion,
+    are picked up by clangd: open scripts/*.c or src/*.c and completion,
     diagnostics and go-to-definition work. for ~/.emc.c copy scripts/emc.h
     next to it (or add -I/usr/local/share/emc to a compile_flags.txt there).
     make check   syntax-checks all scripts with $(CC).
