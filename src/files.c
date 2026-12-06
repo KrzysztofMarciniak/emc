@@ -35,6 +35,7 @@ void dir_fill(const char *dir)
     }
     closedir(d);
     qsort(v, (size_t)n, sizeof(char *), cmp_name);
+    undo_off++;
     ed_clear();
     for (i = 0; i < n; i++) {
         if (i) ed_insert("\n");
@@ -42,6 +43,8 @@ void dir_fill(const char *dir)
         free(v[i]);
     }
     free(v);
+    undo_off--;
+    undo_reset();
     ed_goto(0, 0);
     dirty = 0;
 }

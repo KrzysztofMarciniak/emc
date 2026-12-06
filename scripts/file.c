@@ -44,8 +44,22 @@ static void open_cmd(void) {
                 open_path(p);
 }
 
+static void kill_daemon(void) {
+        char a[8];
+        if (any_modified() &&
+            (!ed_prompt("modified buffers exist, stop daemon? (y/n): ", a,
+                        sizeof a) ||
+             (a[0] != 'y' && a[0] != 'Y')))
+                return;
+        ed_kill();
+}
+
 static void quit(void) {
         char a[8];
+        if (ed_daemon()) { /* the session lives on; this only detaches */
+                ed_quit();
+                return;
+        }
         if (any_modified()) {
                 if (!ed_prompt("modified buffers exist, quit? (y/n): ", a,
                                sizeof a) ||
@@ -62,5 +76,6 @@ void init(void) {
         ed_defun("save-buffer", save);
         ed_defun("find-file", open_cmd);
         ed_defun("save-buffers-kill-emacs", quit);
+        ed_defun("kill-daemon", kill_daemon);
         if (ed_argc() > 1) open_path(ed_argv(1));
 }

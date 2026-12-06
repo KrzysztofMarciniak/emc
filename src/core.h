@@ -18,8 +18,12 @@
 #include <termios.h>
 #include <dirent.h>
 #include <poll.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include "../scripts/emc.h"
 
@@ -31,10 +35,17 @@ typedef struct { char *s; int n; } Row;
 typedef struct { char *b; int n, cap; } Buf;
 typedef struct { int key; void (*fn)(void); } Bind;
 typedef struct { int key, base; } Prefix;
+/* undo record: text s (n bytes) was inserted (ins=1) or deleted (ins=0)
+ * at line y, byte x. ey/ex = end of the inserted text (for merging).
+ * cy/cx = cursor before the command that made it. grp = command id. */
+typedef struct { int y, x, ey, ex, ins, n, grp, cy, cx; char *s; } URec;
+typedef struct { URec *r; int n, cap; } UStack;
+typedef struct { UStack u, re; int saved; long bytes; } Undo;
 typedef struct {
     char name[64], fname[256];
     Row *rows;
     int nrows, cx, cy, roff, coff, dirty, modcount, ctext_w;
+    Undo *undo;
 } Buffer;
 typedef struct { char name[48]; void (*fn)(void); } Cmd;
 typedef struct { int buf, tag, y, x0, x1; char sgr[16]; } Span;
@@ -98,6 +109,10 @@ extern Virt *virts;
 extern int nvirts, capvirts;
 extern char selnames[MAXSEL][64];
 extern int nsel;
+extern int undo_off, undo_grp;
+/* terminal fds: 0/1 standalone, the client socket in daemon mode, -1 when
+ * no client is attached */
+extern int tin, tout, daemon_mode, listen_fd, client_fd;
 
 /* ---------- internal functions ---------- */
 void raw_off(void);
@@ -138,5 +153,22 @@ void complete(char *buf, int size,
               void (*gen)(const char *, void (*)(const char *)));
 int run_src(const char *src, const char *entry, const char *file);
 int run_file(const char *path);
+
+/* undo.c */
+void undo_rec(int ins, int y, int x, const char *s, int n);
+void undo_begin(int selfinsert);
+void undo_reset(void);
+void undo_free(Buffer *b);
+void undo_saved(int clean);
+int undo_run(int redo);
+
+/* daemon.c */
+int wr_all(int fd, const char *b, int n);
+int sock_connect(void);
+int daemon_start(void);
+void srv_accept(void);
+void detach_client(void);
+void daemon_exit(void);
+int client_main(int fd, int nf, char **files);
 
 #endif

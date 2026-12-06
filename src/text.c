@@ -22,6 +22,8 @@ void row_free(int at)
 void insert_char(int c)
 {
     Row *r = &rows[cy];
+    char ch = (char)c;
+    undo_rec(1, cy, cx, &ch, 1);
     r->s = (char *)xrealloc(r->s, (size_t)r->n + 2);
     memmove(r->s + cx + 1, r->s + cx, (size_t)(r->n - cx + 1));
     r->s[cx] = (char)c;
@@ -35,6 +37,7 @@ void insert_char(int c)
 void insert_nl(void)
 {
     Row *r = &rows[cy];
+    undo_rec(1, cy, cx, "\n", 1);
     row_insert(cy + 1, r->s + cx, r->n - cx);
     r = &rows[cy];
     r->n = cx;
@@ -51,12 +54,14 @@ void del_char(void)
     Row *r = &rows[cy];
     Row *q;
     if (cx < r->n) {
+        undo_rec(0, cy, cx, r->s + cx, 1);
         memmove(r->s + cx, r->s + cx + 1, (size_t)(r->n - cx));
         r->n--;
         dirty = 1;
     modcount++;
     need_redraw = 1;
     } else if (cy < nrows - 1) {
+        undo_rec(0, cy, cx, "\n", 1);
         q = &rows[cy + 1];
         r->s = (char *)xrealloc(r->s, (size_t)(r->n + q->n + 1));
         memcpy(r->s + r->n, q->s, (size_t)q->n + 1);

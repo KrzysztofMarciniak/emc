@@ -19,7 +19,10 @@ void ed_buf_append(const char *name, const char *text)
                 wins[w].cy = 1 << 30;     /* snap to end below */
         cy = nrows - 1;
         cx = rows[cy].n;
+        undo_off++;
         ed_insert(text);
+        undo_off--;
+        undo_reset();
         if (!follow) { cy = oy; cx = ox; }
     }
     dirty = od;

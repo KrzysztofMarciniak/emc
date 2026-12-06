@@ -9,6 +9,7 @@ void init(void)
     ed_load("movement.c");
     ed_load("edit.c");
     ed_load("kill.c");
+    ed_load("undo.c");
     ed_load("search.c");
     ed_load("buffer.c");
     ed_load("window.c");
@@ -17,6 +18,7 @@ void init(void)
     ed_load("eval.c");
     ed_load("shell.c");
     ed_load("lsp.c");
+    ed_load("llm.c");   /* after lsp.c: its TAB hands over to lsp-tab */
     ed_load("ft.c");
     ed_load("home.c");
 }

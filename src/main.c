@@ -40,18 +40,43 @@ static void preflight(void)
     msg[0] = 0;
 }
 
+/* emc [--daemon] [-n|--no-daemon] [files]
+ * plain emc connects to a running daemon if there is one, else runs alone */
 int main(int argc, char **argv)
 {
     char p[512], *s, *h;
-    int k, i, sel;
+    int k, i, sel, mode = 0, nf = 0, fd;
+    char **files = (char **)xrealloc(NULL, sizeof(char *) * (size_t)(argc + 1));
 
     signal(SIGPIPE, SIG_IGN);
-    targc = argc;
-    targv = argv;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--daemon")) mode = 1;
+        else if (!strcmp(argv[i], "-n") || !strcmp(argv[i], "--no-daemon")) mode = 2;
+        else if (!strcmp(argv[i], "--")) { while (++i < argc) files[nf++] = argv[i]; }
+        else files[nf++] = argv[i];
+    }
+    if (mode != 2) {
+        fd = sock_connect();
+        if (fd >= 0) {
+            if (mode == 1) {
+                close(fd);
+                fprintf(stderr, "emc: daemon already running\n");
+                return 1;
+            }
+            return client_main(fd, nf, files);
+        }
+    }
+    /* script-visible argv: program name + files (daemon: none) */
+    targv = (char **)xrealloc(NULL, sizeof(char *) * (size_t)(nf + 2));
+    targv[0] = argv[0];
+    for (i = 0; i < nf && mode != 1; i++) targv[i + 1] = files[i];
+    targc = mode == 1 ? 1 : nf + 1;
     buf_new("*scratch*");
     buf_load(0);
     preflight();
-    raw_on();
+    if (mode == 1) {
+        if (!daemon_start()) return 1;
+    } else raw_on();
     ed_load("entrypoint.c");
     h = getenv("HOME");
     if (h) {
@@ -72,6 +97,7 @@ int main(int argc, char **argv)
                 break;
             }
         }
+        if (k == 28 && daemon_mode) { detach_client(); continue; }
         if (k == 28) exit(0); /* C-\ : emergency exit, always works */
         sel = 0;
         if (k >= SELKEY && k < SELKEY + 256) {      /* shift+arrow: extend selection */
@@ -83,9 +109,10 @@ int main(int argc, char **argv)
         curkey = k;
         for (i = 0; i < nbb; i++)
             if (bbinds[i].key == k && !strcmp(bbinds[i].buf, bufs[curbuf]->name)) break;
-        if (i < nbb) { bbinds[i].fn(); if (shiftmark && !sel) ed_mark_clear(); continue; }
+        if (i < nbb) { undo_begin(0); bbinds[i].fn(); if (shiftmark && !sel) ed_mark_clear(); continue; }
         for (i = 0; i < nbinds; i++)
             if (binds[i].key == k) break;
+        undo_begin(i == nbinds && ((k >= 32 && k < 127) || (k >= 128 && k < 256)));
         if (i < nbinds) binds[i].fn();
         else if ((k >= 32 && k < 127) || (k >= 128 && k < 256)) insert_char(k);
         if (shiftmark && !sel) ed_mark_clear();     /* plain key ends a shift selection */

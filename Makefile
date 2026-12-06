@@ -2,7 +2,7 @@ PREFIX  = /usr/local
 BINDIR  = $(PREFIX)/bin
 SHARE   = $(PREFIX)/share/emc
 CFLAGS  = -std=c89 -O2 -Wall
-LDLIBS  = -ltcc -ldl
+LDLIBS  = -ltcc -ldl -lpthread
 VERSION = 0.1
 # dir holding libtcc1.a; autodetected, override: make TCCLIB=/path
 TCCLIB  = $(shell d=$$(find /usr/lib /usr/lib64 /usr/local/lib -name libtcc1.a 2>/dev/null | head -n1); [ -n "$$d" ] && dirname "$$d")

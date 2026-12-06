@@ -29,7 +29,16 @@ BUILD (manual, no make)
          EMC_DIR=$PWD/scripts ./emc [file]
 
 RUN
-    emc [file]
+    emc [file...]       connects to a running daemon, else runs standalone
+    emc --daemon        start the editor in the background (no terminal);
+                        it keeps buffers, shells and clangd alive
+    emc -n [file]       never connect, run standalone
+    env EMC_SOCKET  socket path (default $XDG_RUNTIME_DIR/emc.sock or
+                    /tmp/emc-UID/sock); log next to it as <socket>.log
+
+    with a daemon, emc is a thin client: keys go to the daemon, the screen
+    comes back. one client at a time, a new one takes over the session.
+    C-x C-c and C-\\ only detach; M-x kill-daemon stops it.
 
     env EMC_DIR   script dir override (default: compiled in)
     env EMC_TCC   dir containing libtcc1.a ("libtcc1.a not found");
@@ -50,6 +59,8 @@ KEYS
     C-d DEL RET TAB                                        editing
     C-k C-y C-@ C-w M-w C-g                                kill/mark/region
     C-s                                                    search
+    C-/ C-_ C-x u   undo (one command, typing grouped by 20 chars)
+    M-_ C-x C-u     redo (any new edit drops the redo history)
     selection: C-@ sets the mark; mark..cursor is highlighted. C-w / M-w
              cut / copy it, C-g clears. shift+arrows select too (any
              other key ends that selection).
@@ -135,6 +146,7 @@ SCRIPTS
     entrypoint.c  load order, C-x prefix
     movement.c    movement
     edit.c        basic editing (RET opens the entry in a directory buffer)
+    undo.c        undo / redo bindings
     kill.c        kill ring (single slot), mark, region
     search.c      forward search (empty input repeats last)
     buffer.c      C-x b, C-x k, C-x C-b
@@ -142,6 +154,7 @@ SCRIPTS
     eval.c        M-x, M-:, C-x C-e, C-x C-l
     home.c        *homepage* menu (M-x homepage) and *scratch* contents
     view.c        zoom (C-x z), center-cursor (C-x c), center-text (C-x t)
+    llm.c         OpenRouter chat + inline completion (see LLM)
     ft.c          ft-mode: tree of plain files as an outline (see FT)
 
     emc.h         the API declarations (installed next to the scripts)
@@ -233,7 +246,8 @@ API  (declared automatically in every script)
       int  ed_load(const char *name)       compile + run script, calls init()
       int  ed_eval(const char *code)       run a snippet
       int  ed_argc(void)  const char *ed_argv(int i)
-      void ed_quit(void)
+      void ed_quit(void)   (daemon: detach)  void ed_kill(void)  int ed_daemon(void)
+      int  ed_undo(void)  int ed_redo(void)
 
     keys: C('x') ctrl   M('x') meta   CX('x') after C-x  (CX(C('s')) = C-x C-s)
     arrows/home/end/del/pgup/pgdn arrive as C-p C-n C-f C-b C-a C-e C-d M-v C-v.
@@ -254,6 +268,33 @@ EXAMPLE  ~/.emc.c
         ed_bind(M('u'), upcase_line);
     }
 
+LLM  (scripts/llm.c, OpenRouter via curl)
+    needs curl and $OPENROUTER_API_KEY. each request is a curl child process
+    watched with ed_watch, so emc never blocks; M-x llm-stop kills it.
+    C-c q   ask. region (or the whole buffer, <16KB) is sent as context; the
+            answer streams into *llm*, follow-ups keep the conversation
+    in *llm* the answer ends with a fresh "## you" line: write your reply
+            under it and press C-c C-c (M-x llm-send)
+    C-c c   complete at point; ghost text appears after the cursor
+    C-c l   toggle auto-complete (after ~400ms idle; EMC_LLM_AUTO=1 = on)
+    TAB or C-c y accepts the ghost text, any edit or move drops it
+    M-x llm-new (reset chat)  llm-model  llm-complete-model  llm-stop
+    env EMC_LLM_MODEL, EMC_LLM_COMPLETE_MODEL, EMC_LLM_URL (any
+    OpenAI-compatible endpoint), EMC_LLM_DELAY (idle ticks of 100ms)
+
+THREADS
+    int ed_thread(void (*work)(void *), void *arg, void (*done)(void *))
+    runs work(arg) on its own thread. when it returns, done(arg) runs on the
+    editor thread (poll loop, like an ed_watch callback), so done() may call
+    any ed_* function. work() must NOT call ed_* or touch editor state: it
+    only computes/blocks and leaves the result in arg. done may be NULL.
+    returns 1 if the thread started. link needs -lpthread (Makefile has it).
+
+        static void slow(void *a) { sleep(2); *(int *)a = 42; }
+        static void fin(void *a)  { char m[32]; sprintf(m, "got %d", *(int *)a); ed_msg(m); }
+        static int res;
+        static void go(void) { ed_thread(slow, &res, fin); }
+
 CLANGD / EDITORS
     every script does  #include "emc.h"  (also injected automatically, the
     include is for tooling). scripts/compile_flags.txt and compile_flags.txt
@@ -263,6 +304,10 @@ CLANGD / EDITORS
     make check   syntax-checks all scripts with $(CC).
 
 NOTES
-    - no undo, no utf-8 column handling, single-slot kill ring, one window.
+    - undo is per buffer, 8MB of text; loading a file or replacing a buffer
+      (shell output, *references*, ...) starts a fresh history.
+    - no utf-8 column handling, single-slot kill ring.
+    - the editor itself is single-threaded: one poll loop owns all state.
+      slow work goes on ed_thread(); see THREADS.
     - script states are never freed (bound functions must stay valid).
     - a script crash restores the terminal and exits.

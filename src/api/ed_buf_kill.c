@@ -13,6 +13,7 @@ int ed_buf_kill(const char *name)
     b = bufs[i];
     for (j = 0; j < b->nrows; j++) free(b->rows[j].s);
     free(b->rows);
+    undo_free(b);
     free(b);
     memmove(&bufs[i], &bufs[i + 1], sizeof(Buffer *) * (size_t)(nbufs - i - 1));
     nbufs--;

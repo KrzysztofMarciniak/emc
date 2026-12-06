@@ -8,8 +8,11 @@ void ed_buf_set(const char *name, const char *text)
     win_init();
     buf_save();
     buf_load(i);
+    undo_off++;
     ed_clear();
     ed_insert(text);
+    undo_off--;
+    undo_reset();
     cx = cy = roff = coff = 0;
     dirty = 0;
     buf_save();

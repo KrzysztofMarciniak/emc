@@ -58,9 +58,12 @@ int ed_find_file(const char *in)
     fclose(fp);
     if (b.n && b.b[b.n - 1] == '\n') b.n--;
     bc(&b, 0);
+    undo_off++;
     ed_insert(b.b);
+    undo_off--;
     free(b.b);
     ed_goto(0, 0);
     dirty = 0;
+    undo_reset();
     return 1;
 }

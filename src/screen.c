@@ -179,10 +179,13 @@ void refresh(void)
     Buf *a = &scr;
 
     need_redraw = 0;
-    if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row > 3 && w.ws_col > 0) {
-        sr = w.ws_row; sc = w.ws_col;
-    } else {
-        sr = 24; sc = 80;
+    if (tout < 0) return;               /* daemon with no client attached */
+    if (!daemon_mode) {
+        if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row > 3 && w.ws_col > 0) {
+            sr = w.ws_row; sc = w.ws_col;
+        } else {
+            sr = 24; sc = 80;
+        }
     }
     win_init();
     buf_save();
@@ -231,5 +234,5 @@ void refresh(void)
     if (prompting) { crow = sr - 1; ccol = n; }
     sprintf(tmp, "\x1b[%d;%dH\x1b[?25h", crow + 1, ccol + 1);
     bs(a, tmp);
-    write(1, a->b, (size_t)a->n);
+    if (wr_all(tout, a->b, a->n) < 0 && daemon_mode) detach_client();
 }

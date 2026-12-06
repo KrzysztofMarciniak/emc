@@ -1637,6 +1637,7 @@ void init(void)
         ed_bind(M('?'), lsp_refs);
         ed_bind(M('/'), lsp_complete);
         ed_bind(C('i'), lsp_tab);
+        ed_defun("lsp-tab", lsp_tab);
         ed_bind(CC('h'), lsp_hover);
         ed_bind(CC('H'), lsp_hover_buf);
         ed_bind(CC('r'), lsp_rename);

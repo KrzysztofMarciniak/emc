@@ -31,7 +31,16 @@ void raw_on(void)
 int rdt(void)
 {
     unsigned char c;
-    int r = (int)read(0, &c, 1);
+    struct pollfd p;
+    int r;
+    if (tin < 0) return -1;
+    if (tin != 0) {                     /* socket: no VTIME, so time out here */
+        p.fd = tin; p.events = POLLIN; p.revents = 0;
+        if (poll(&p, 1, 50) <= 0) return -1;
+    }
+    r = (int)read(tin, &c, 1);
+    if (r == 0 && tin != 0) { detach_client(); return -1; }
+    if (r < 0 && tin != 0 && errno != EINTR && errno != EAGAIN) detach_client();
     return r == 1 ? (int)c : -1;
 }
 
@@ -39,28 +48,30 @@ int rdt(void)
  * or -1 after servicing watchers / idle hooks (never while prompting). */
 int pump(void)
 {
-    struct pollfd p[9];
+    struct pollfd p[10];
     int fds[8], i, k, n, c, nw = nwatch;
 
-    p[0].fd = 0; p[0].events = POLLIN; p[0].revents = 0;
+    p[0].fd = tin; p[0].events = POLLIN; p[0].revents = 0;   /* -1: ignored */
+    p[nw + 1].fd = listen_fd; p[nw + 1].events = POLLIN; p[nw + 1].revents = 0;
     for (i = 0; i < nw; i++) {
         fds[i] = watches[i].fd;
         p[i + 1].fd = fds[i]; p[i + 1].events = POLLIN; p[i + 1].revents = 0;
     }
-    n = poll(p, (nfds_t)(nw + 1), 100);
+    n = poll(p, (nfds_t)(nw + 2), 100);
+    if (n > 0 && listen_fd >= 0 && (p[nw + 1].revents & POLLIN)) srv_accept();
     if (!prompting && n > 0) {
         for (i = 0; i < nw; i++) {
             if (!(p[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             for (k = 0; k < nwatch; k++)
-                if (watches[k].fd == fds[i]) { watches[k].fn(fds[i]); break; }
+                if (watches[k].fd == fds[i]) { undo_begin(0); watches[k].fn(fds[i]); break; }
         }
     }
-    if (n > 0 && (p[0].revents & (POLLIN | POLLHUP))) {
+    if (n > 0 && tin >= 0 && (p[0].revents & (POLLIN | POLLHUP))) {
         c = rdt();
         if (c >= 0) return c;
     }
     if (!prompting && n == 0)
-        for (i = 0; i < nidle; i++) idles[i]();
+        for (i = 0; i < nidle; i++) { undo_begin(0); idles[i](); }
     if (!prompting && need_redraw) refresh();
     return -1;
 }
@@ -84,6 +95,15 @@ int read_key(void)
         e = rdt();
         if (e >= '0' && e <= '9') {
             f = rdt();
+            if (e == '8' && f == ';') {         /* resize from the client */
+                int rr = 0, cc = 0;
+                while ((d = rdt()) >= '0' && d <= '9') rr = rr * 10 + d - '0';
+                while ((d = rdt()) >= '0' && d <= '9') cc = cc * 10 + d - '0';
+                if (rr > 3 && cc > 0) { sr = rr; sc = cc; }
+                need_redraw = 1;
+                refresh();
+                return read_key();
+            }
             if (f == ';') {             /* modified arrows: ESC [ 1 ; mod X */
                 f = rdt();
                 d = rdt();

@@ -67,7 +67,14 @@ int ed_load(const char *name);
 int ed_eval(const char *code);
 int ed_argc(void);
 const char *ed_argv(int i);
-void ed_quit(void);
+void ed_quit(void);      /* daemon: detach this client, session keeps running */
+void ed_kill(void);      /* really exit, daemon included */
+int ed_daemon(void);     /* 1 when running as --daemon */
+int ed_undo(void);       /* undo / redo one command; 1 if it did something */
+int ed_redo(void);
+/* run work(arg) on a new thread; done(arg) (may be NULL) then runs on the
+ * editor thread. work() must not call any ed_* function. 1 = started. */
+int ed_thread(void (*work)(void *), void *arg, void (*done)(void *));
 
 /* prompt with TAB completion. gen(text, add) calls add(full_string) for
  * every candidate; the core keeps those starting with the typed text. */

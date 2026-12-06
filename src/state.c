@@ -38,3 +38,5 @@ Virt *virts;
 int nvirts, capvirts;
 char selnames[MAXSEL][64];
 int nsel;
+int undo_off, undo_grp;
+int tin = 0, tout = 1, daemon_mode, listen_fd = -1, client_fd = -1;
