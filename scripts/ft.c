@@ -23,7 +23,7 @@
  *   C-c f  ft-follow    follow file:... link at cursor
  *   C-c l  ft-link      insert file:... link at cursor (TAB completes files)
  *   C-c g  ft-tag       add a tag to current node's tags: header (TAB completes)
- *   C-c s  ft-tags      search nodes by tags in a background thread, RET visits
+ *   C-c s  ft-tags      search nodes by tag regex in a thread, RET visits
  *   M-x    ft-example   create the Selenographia example outline (no overwrite)
  */
 #include "emc.h"
@@ -35,6 +35,7 @@
 #include <limits.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <regex.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -49,6 +50,17 @@ static int last_cur_y = -1;
 static int last_cur_x = -1;
 static int last_cur_mod = -1;
 static char last_cur_file[4096] = "";
+
+static char *xstrdup(const char *s)
+{
+    size_t n;
+    char *p;
+    if (!s) return NULL;
+    n = strlen(s) + 1;
+    p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
 
 /* ---- paths ---- */
 
@@ -769,49 +781,82 @@ static int line_has_tag_token(const char *s, const char *tag)
     return 0;
 }
 
+/* Find tags: line in current buffer (header first, then fallback scan) and
+ * append space-separated tag at the end of that line. */
 static void add_tag_to_header(const char *tag)
 {
-    int h = header_len(), i, y = ed_y(), x = ed_x();
-    char cur[1024], next[1200];
+    int h = header_len(), n = ed_lines(), i, y = ed_y(), x = ed_x();
+    int tag_line = -1;
 
     for (i = 0; i < h; i++) {
-        const char *ln = ed_line(i);
-        if (!strncmp(ln, "tags:", 5)) {
-            const char *val = ln + 5;
-            if (line_has_tag_token(val, tag)) {
-                ed_msg("ft: tag already present");
-                return;
+        if (!strncmp(ed_line(i), "tags:", 5)) {
+            tag_line = i;
+            break;
+        }
+    }
+    if (tag_line < 0) {
+        for (i = 0; i < n; i++) {
+            if (!strncmp(ed_line(i), "tags:", 5)) {
+                tag_line = i;
+                break;
             }
-            snprintf(cur, sizeof cur, "%s", val);
-            while (*cur && isspace((unsigned char)cur[strlen(cur) - 1]))
-                cur[strlen(cur) - 1] = 0;
-            if (cur[0])
-                snprintf(next, sizeof next, "tags:%s %s", cur, tag);
-            else
-                snprintf(next, sizeof next, "tags: %s", tag);
-            ed_replace(i, 0, i, ed_line_len(i), next);
-            ed_goto(y, x);
-            ed_msg("ft: tag added (unsaved)");
-            return;
         }
     }
 
-    snprintf(next, sizeof next, "tags: %s\n", tag);
-    if (h < ed_lines()) {
-        ed_replace(h, 0, h, 0, next);
-        ed_goto(y >= h ? y + 1 : y, x);
-    } else {
-        ed_goto(ed_lines() - 1, ed_line_len(ed_lines() - 1));
-        ed_insert("\n");
-        next[strlen(next) - 1] = 0;
-        ed_insert(next);
+    if (tag_line >= 0) {
+        const char *ln = ed_line(tag_line);
+        int llen = ed_line_len(tag_line);
+        const char *val = ln + 5;
+        size_t cur_len = strlen(ln);
+        char *next = (char *)malloc(cur_len + strlen(tag) + 4);
+        if (!next) return;
+
+        if (line_has_tag_token(val, tag)) {
+            ed_msg("ft: tag already present");
+            free(next);
+            return;
+        }
+
+        snprintf(next, cur_len + strlen(tag) + 4, "%s", ln);
+        {
+            size_t l = strlen(next);
+            while (l > 5 && isspace((unsigned char)next[l - 1]))
+                next[--l] = 0;
+            if (l > 5)
+                snprintf(next + l, strlen(tag) + 3, " %s", tag);
+            else
+                snprintf(next + l, strlen(tag) + 4, " %s", tag);
+        }
+
+        ed_replace(tag_line, 0, tag_line, llen, next);
         ed_goto(y, x);
+        free(next);
+        ed_msg("ft: tag added (unsaved)");
+        return;
     }
-    ed_msg("ft: tags line added (unsaved)");
+
+    {
+        char *next = (char *)malloc(strlen(tag) + 16);
+        if (!next) return;
+        snprintf(next, strlen(tag) + 16, "tags: %s\n", tag);
+        if (h < n) {
+            ed_replace(h, 0, h, 0, next);
+            ed_goto(y >= h ? y + 1 : y, x);
+        } else {
+            int last = n > 0 ? n - 1 : 0;
+            ed_goto(last, ed_line_len(last));
+            ed_insert("\n");
+            next[strlen(next) - 1] = 0;
+            ed_insert(next);
+            ed_goto(y, x);
+        }
+        free(next);
+        ed_msg("ft: tags line added (unsaved)");
+    }
 }
 
 /* Collect unique tags across $FT_ROOT for TAB completion in ft-tag. */
-static void collect_tags_from_dir(const char *dir, char **pool, int *count, int *cap)
+static void collect_tags_from_dir(const char *dir, char ***pool, int *count, int *cap)
 {
     DIR *d = opendir(dir);
     struct dirent *ent;
@@ -845,7 +890,8 @@ static void collect_tags_from_dir(const char *dir, char **pool, int *count, int 
                         size_t tlen = (size_t)(q - p);
                         int seen = 0, k;
                         for (k = 0; k < *count; k++) {
-                            if (strlen(pool[k]) == tlen && strncmp(pool[k], p, tlen) == 0) {
+                            if (strlen((*pool)[k]) == tlen &&
+                                strncmp((*pool)[k], p, tlen) == 0) {
                                 seen = 1;
                                 break;
                             }
@@ -853,16 +899,17 @@ static void collect_tags_from_dir(const char *dir, char **pool, int *count, int 
                         if (!seen && tlen > 0) {
                             if (*count >= *cap) {
                                 int ncap = *cap ? (*cap * 2) : 64;
-                                char **np = (char **)realloc(pool, (size_t)ncap * sizeof(char *));
+                                char **np = (char **)realloc(*pool,
+                                                            (size_t)ncap * sizeof(char *));
                                 if (!np) break;
-                                pool = np;
+                                *pool = np;
                                 *cap = ncap;
                             }
                             char *tok = (char *)malloc(tlen + 1);
                             if (tok) {
                                 memcpy(tok, p, tlen);
                                 tok[tlen] = 0;
-                                pool[(*count)++] = tok;
+                                (*pool)[(*count)++] = tok;
                             }
                         }
                         p = q;
@@ -904,12 +951,12 @@ static void ft_tag(void)
     int sz = max_path();
     char tag[256];
     char *root = (char *)malloc((size_t)sz);
+
     free_tag_pool();
     if (root) {
         root_dir(root, sz);
         if (is_dir(root))
-            collect_tags_from_dir(root, g_tag_pool, &g_tag_count, &g_tag_cap);
-        /* collect_tags_from_dir takes pool by value, so refresh via static helper */
+            collect_tags_from_dir(root, &g_tag_pool, &g_tag_count, &g_tag_cap);
         free(root);
     }
     if (!ed_prompt_c("add tag (TAB for existing): ", tag, sizeof tag, gen_existing_tags)) {
@@ -917,6 +964,7 @@ static void ft_tag(void)
         return;
     }
     free_tag_pool();
+
     {
         char *s = tag, *e;
         while (*s && isspace((unsigned char)*s)) s++;
@@ -927,17 +975,42 @@ static void ft_tag(void)
     }
 }
 
-/* ---- threaded tag search ---- */
+/* ---- threaded regex tag search ---- */
 
 typedef struct {
     char *root;
-    char *query;
+    char *pattern;
     char *result;
+    char errbuf[256];
     int err;
 } TagSearch;
 
-static void scan_dir_for_tags(const char *dir, const char *query,
-                              char **out, size_t *len, size_t *cap)
+static int tags_line_matches_regex(const char *tags_line, const regex_t *re)
+{
+    const char *p = tags_line;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && !isspace((unsigned char)*q)) q++;
+        size_t tlen = (size_t)(q - p);
+        char *tok = (char *)malloc(tlen + 1);
+        if (tok) {
+            int rc;
+            memcpy(tok, p, tlen);
+            tok[tlen] = 0;
+            rc = regexec(re, tok, 0, NULL, 0);
+            free(tok);
+            if (rc == 0)
+                return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+
+static void scan_dir_for_tag_regex(const char *dir, const regex_t *re,
+                                   char **out, size_t *len, size_t *cap)
 {
     DIR *d = opendir(dir);
     struct dirent *ent;
@@ -954,7 +1027,7 @@ static void scan_dir_for_tags(const char *dir, const char *query,
         snprintf(sub, dlen + nlen + 2, "%s/%s", dir, ent->d_name);
 
         if (is_dir(sub)) {
-            scan_dir_for_tags(sub, query, out, len, cap);
+            scan_dir_for_tag_regex(sub, re, out, len, cap);
         } else {
             FILE *fp = fopen(sub, "rb");
             if (fp) {
@@ -978,49 +1051,26 @@ static void scan_dir_for_tags(const char *dir, const char *query,
                 }
                 fclose(fp);
 
-                /* Every whitespace-separated token in query must appear in tags_line. */
-                if (tags_line[0]) {
-                    int all_match = 1, any_q = 0;
-                    const char *qp = query;
-                    while (*qp) {
-                        while (*qp && isspace((unsigned char)*qp)) qp++;
-                        if (!*qp) break;
-                        const char *qe = qp;
-                        while (*qe && !isspace((unsigned char)*qe)) qe++;
-                        size_t qlen = (size_t)(qe - qp);
-                        char *qtok = (char *)malloc(qlen + 1);
-                        if (qtok) {
-                            any_q = 1;
-                            memcpy(qtok, qp, qlen);
-                            qtok[qlen] = 0;
-                            if (!line_has_tag_token(tags_line, qtok))
-                                all_match = 0;
-                            free(qtok);
+                if (tags_line[0] && tags_line_matches_regex(tags_line, re)) {
+                    char entry[2048];
+                    snprintf(entry, sizeof entry, "%s:1: [%s] %s\n",
+                             sub, tags_line, title);
+                    size_t elen = strlen(entry);
+                    if (*len + elen + 1 > *cap) {
+                        size_t ncap = (*cap ? *cap : 4096) * 2;
+                        while (ncap < *len + elen + 1) ncap *= 2;
+                        char *nout = (char *)realloc(*out, ncap);
+                        if (nout) {
+                            *out = nout;
+                            *cap = ncap;
+                        } else {
+                            elen = 0;
                         }
-                        if (!all_match) break;
-                        qp = qe;
                     }
-                    if (any_q && all_match) {
-                        char entry[2048];
-                        snprintf(entry, sizeof entry, "%s:1: [%s] %s\n",
-                                 sub, tags_line, title);
-                        size_t elen = strlen(entry);
-                        if (*len + elen + 1 > *cap) {
-                            size_t ncap = (*cap ? *cap : 4096) * 2;
-                            while (ncap < *len + elen + 1) ncap *= 2;
-                            char *nout = (char *)realloc(*out, ncap);
-                            if (nout) {
-                                *out = nout;
-                                *cap = ncap;
-                            } else {
-                                elen = 0;
-                            }
-                        }
-                        if (elen > 0) {
-                            memcpy(*out + *len, entry, elen);
-                            *len += elen;
-                            (*out)[*len] = 0;
-                        }
+                    if (elen > 0) {
+                        memcpy(*out + *len, entry, elen);
+                        *len += elen;
+                        (*out)[*len] = 0;
                     }
                 }
             }
@@ -1033,14 +1083,29 @@ static void scan_dir_for_tags(const char *dir, const char *query,
 static void tag_search_work(void *arg)
 {
     TagSearch *ts = (TagSearch *)arg;
+    regex_t re;
+    int rc;
     size_t len = 0, cap = 4096;
-    char *out = (char *)malloc(cap);
+    char *out;
+
+    rc = regcomp(&re, ts->pattern, REG_EXTENDED | REG_NOSUB);
+    if (rc != 0) {
+        regerror(rc, &re, ts->errbuf, sizeof ts->errbuf);
+        ts->err = 1;
+        return;
+    }
+
+    out = (char *)malloc(cap);
     if (!out) {
+        regfree(&re);
+        snprintf(ts->errbuf, sizeof ts->errbuf, "out of memory");
         ts->err = 1;
         return;
     }
     out[0] = 0;
-    scan_dir_for_tags(ts->root, ts->query, &out, &len, &cap);
+    scan_dir_for_tag_regex(ts->root, &re, &out, &len, &cap);
+    regfree(&re);
+
     ts->result = out;
     ts->err = 0;
 }
@@ -1048,33 +1113,37 @@ static void tag_search_work(void *arg)
 static void tag_search_done(void *arg)
 {
     TagSearch *ts = (TagSearch *)arg;
-    if (!ts->err && ts->result && ts->result[0]) {
+    if (ts->err) {
+        char msg[320];
+        snprintf(msg, sizeof msg, "ft: tag regex error: %s", ts->errbuf);
+        ed_msg(msg);
+    } else if (ts->result && ts->result[0]) {
         ed_buf_set(TAGS_BUF, ts->result);
         ed_show(TAGS_BUF);
-        ed_msg("ft: tag search complete");
+        ed_msg("ft: tag regex search complete");
     } else {
-        ed_msg("ft: no matching tags");
+        ed_msg("ft: no tags matched regex");
     }
     free(ts->result);
     free(ts->root);
-    free(ts->query);
+    free(ts->pattern);
     free(ts);
 }
 
 static void ft_tags(void)
 {
     int sz = max_path();
-    char q[256];
-    if (!ed_prompt("tags (space-separated, all must match): ", q, sizeof q) || !q[0])
+    char pat[256];
+    if (!ed_prompt("tag regex: ", pat, sizeof pat) || !pat[0])
         return;
 
     TagSearch *ts = (TagSearch *)calloc(1, sizeof *ts);
     if (!ts) return;
     ts->root = (char *)malloc((size_t)sz);
-    ts->query = strdup(q);
-    if (!ts->root || !ts->query) {
+    ts->pattern = xstrdup(pat);
+    if (!ts->root || !ts->pattern) {
         free(ts->root);
-        free(ts->query);
+        free(ts->pattern);
         free(ts);
         return;
     }
@@ -1082,18 +1151,18 @@ static void ft_tags(void)
     if (!is_dir(ts->root)) {
         ed_msg("ft: root directory does not exist");
         free(ts->root);
-        free(ts->query);
+        free(ts->pattern);
         free(ts);
         return;
     }
     if (!ed_thread(tag_search_work, ts, tag_search_done)) {
         ed_msg("ft: failed to start tag search thread");
         free(ts->root);
-        free(ts->query);
+        free(ts->pattern);
         free(ts);
         return;
     }
-    ed_msg("ft: searching tags in background...");
+    ed_msg("ft: searching tags by regex in background...");
 }
 
 /* ---- agenda ---- */

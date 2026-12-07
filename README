@@ -118,7 +118,7 @@ FT  (scripts/ft.c, root = $FT_ROOT, default ~/notes)
     C-c t  ft-todo      cycle state        C-c a  ft-agenda (RET visits)
     C-c m  ft-refile    mv to dir          C-c x  ft-archive (to root/.archive/)
     C-c f  ft-follow    follow file: link  C-c l  ft-link  (insert, TAB completes)
-    C-c g  ft-tag       add tag to header  C-c s  ft-tags  (search tags in thread)
+    C-c g  ft-tag       add tags to header  C-c s  ft-tags  (search tags in thread, now with regex support)
     M-x    ft-example   seed Selenographia example (also auto-seeded on new root)
 
 ADD A COMMAND ON THE FLY
