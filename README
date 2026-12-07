@@ -111,9 +111,15 @@ FT  (scripts/ft.c, root = $FT_ROOT, default ~/notes)
     the directory tree is the outline: a leaf is a file, a node with
     children is a directory whose own text is in its 'index' file.
     a node = "key: value" lines, blank line, body (title, state, tags).
+    links use file:<target> (root-relative or ./relative; dirs resolve to
+    index), highlight on idle (cyan = exists, red = missing), and show the
+    resolved path + C-c f hint on cursor hover.
     C-c o  ft-open      open root          C-c w  ft-new  (a/b/name, a/b/ = dir)
     C-c t  ft-todo      cycle state        C-c a  ft-agenda (RET visits)
     C-c m  ft-refile    mv to dir          C-c x  ft-archive (to root/.archive/)
+    C-c f  ft-follow    follow file: link  C-c l  ft-link  (insert, TAB completes)
+    C-c g  ft-tag       add tag to header  C-c s  ft-tags  (search tags in thread)
+    M-x    ft-example   seed Selenographia example (also auto-seeded on new root)
 
 ADD A COMMAND ON THE FLY
     1. write test.c anywhere:
