@@ -11,6 +11,7 @@ void init(void)
     ed_load("kill.c");
     ed_load("info.c");
     ed_load("recover.c");
+    ed_load("config.c");
     ed_load("undo.c");
     ed_load("search.c");
     ed_load("buffer.c");

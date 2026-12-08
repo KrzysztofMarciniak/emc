@@ -1,6 +1,8 @@
 /* llm.c - OpenRouter chat and inline completion. needs curl and
  * $OPENROUTER_API_KEY. every request is a curl child process whose stdout
- * is an ed_watch fd, so the editor never blocks; stopping = killing curl.
+ * is read by the core (ed_proc_*), so the editor never blocks; stopping = killing curl.
+ * the request body goes to curl through stdin (no temp file); JSON is built and
+ * parsed with ed_jw_* / ed_json_*.
  *
  *   C-c q   ask (region or buffer as context)   answer streams into *llm*
  *   C-c C-c in *llm*: send what you wrote under the last "## you" line
@@ -41,11 +43,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <errno.h>
-#include <sys/wait.h>
 
 #define LLMBUF "*llm*"
 #define GTAG 7421
@@ -54,226 +51,169 @@
 #define DEF_CHAT "anthropic/claude-sonnet-4.5"
 #define DEF_COMP "mistralai/codestral-2508"
 
-typedef struct { char *b; int n, cap; } Sb;
-
-static void sb_put(Sb *s, const char *p, int n)
-{
-    if (s->n + n + 1 > s->cap) {
-        s->cap = (s->n + n + 1) * 2;
-        s->b = realloc(s->b, s->cap);
-    }
-    memcpy(s->b + s->n, p, n);
-    s->n += n;
-    s->b[s->n] = 0;
-}
-static void sb_s(Sb *s, const char *p) { sb_put(s, p, (int)strlen(p)); }
-static const char *sb_str(Sb *s) { return s->b ? s->b : ""; }
-static void sb_free(Sb *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
-
-/* append p as a JSON string literal */
-static void jstr(Sb *o, const char *p)
-{
-    char t[8];
-    sb_s(o, "\"");
-    for (; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"') sb_s(o, "\\\"");
-        else if (c == '\\') sb_s(o, "\\\\");
-        else if (c == '\n') sb_s(o, "\\n");
-        else if (c == '\r') sb_s(o, "\\r");
-        else if (c == '\t') sb_s(o, "\\t");
-        else if (c < 32) { snprintf(t, sizeof t, "\\u%04x", c); sb_s(o, t); }
-        else sb_put(o, p, 1);
-    }
-    sb_s(o, "\"");
-}
-
-static unsigned hex4(const char *p)
-{
-    unsigned v = 0;
-    int i;
-    for (i = 0; i < 4; i++) {
-        char c = p[i];
-        if (c >= '0' && c <= '9') v = v * 16 + (c - '0');
-        else if (c >= 'a' && c <= 'f') v = v * 16 + (c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v = v * 16 + (c - 'A' + 10);
-        else return '?';
-    }
-    return v;
-}
-
-static void utf8(Sb *o, unsigned u)
-{
-    char t[4];
-    int n;
-    if (u < 0x80) { t[0] = (char)u; n = 1; }
-    else if (u < 0x800) { t[0] = 0xC0 | (u >> 6); t[1] = 0x80 | (u & 63); n = 2; }
-    else if (u < 0x10000) { t[0] = 0xE0 | (u >> 12); t[1] = 0x80 | ((u >> 6) & 63); t[2] = 0x80 | (u & 63); n = 3; }
-    else { t[0] = 0xF0 | (u >> 18); t[1] = 0x80 | ((u >> 12) & 63); t[2] = 0x80 | ((u >> 6) & 63); t[3] = 0x80 | (u & 63); n = 4; }
-    sb_put(o, t, n);
-}
-
-/* decode a JSON string body (p is after the opening quote) into o */
-static void unq(const char *p, Sb *o)
-{
-    unsigned u, lo;
-    for (; *p && *p != '"'; p++) {
-        if (*p != '\\') { sb_put(o, p, 1); continue; }
-        p++;
-        if (!*p) return;
-        switch (*p) {
-        case 'n': sb_s(o, "\n"); break;
-        case 't': sb_s(o, "\t"); break;
-        case 'r': break;
-        case 'b': case 'f': break;
-        case 'u':
-            u = hex4(p + 1);
-            p += 4;
-            if (u >= 0xD800 && u < 0xDC00 && p[1] == '\\' && p[2] == 'u') {
-                lo = hex4(p + 3);
-                if (lo >= 0xDC00 && lo < 0xE000) { u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00); p += 6; }
-            }
-            utf8(o, u);
-            break;
-        default: sb_put(o, p, 1);
-        }
-    }
-}
-
 /* ---------- one curl request ---------- */
 
 typedef struct Req Req;
 struct Req {
-    int pid, fd, got;
-    char body[64];
-    Sb line, text, err;
+    EdProc *proc;                       /* NULL when no request is running */
+    int gen;                            /* bumps on stop and finish: late callbacks of an old run are ignored */
+    int got;                            /* some answer text arrived */
+    EdSb *line, *text, *err;            /* current SSE line, the whole answer, raw error text */
+    char *emsg;                         /* error message found in the stream */
     void (*chunk)(Req *, const char *);
+    void (*done)(Req *);
 };
-static Req chat = { 0, -1 }, comp = { 0, -1 };
+static Req chat, comp;
+
+typedef struct { Req *r; int gen; } Run;        /* the process's user data */
+
+static void sb_reset(EdSb **s)
+{
+    if (*s) ed_sb_free(*s);
+    *s = ed_sb_new();
+}
 
 static void req_reset(Req *r)
 {
-    sb_free(&r->line); sb_free(&r->text); sb_free(&r->err);
+    sb_reset(&r->line); sb_reset(&r->text); sb_reset(&r->err);
+    free(r->emsg);
+    r->emsg = NULL;
     r->got = 0;
 }
 
 static void req_stop(Req *r)
 {
-    if (r->fd < 0) return;
-    ed_unwatch(r->fd);
-    close(r->fd);
-    r->fd = -1;
-    kill(r->pid, SIGKILL);
-    waitpid(r->pid, NULL, 0);
-    unlink(r->body);
+    if (!r->proc) return;
+    ed_proc_stop(r->proc);
+    r->proc = NULL;
+    r->gen++;
 }
 
-static int req_start(Req *r, const char *json, void (*cb)(int), void (*chunk)(Req *, const char *))
+/* {"role": role, "content": text} as the next element of the open "messages" array */
+static void jmsg(EdJw *w, const char *role, const char *text)
 {
-    int out[2], f, dn;
-    char cmd[512];
+    ed_jw_obj(w);
+    ed_jw_kstr(w, "role", role);
+    ed_jw_kstr(w, "content", text);
+    ed_jw_end(w);
+}
+
+static void data_err(Req *r, const char *raw)
+{
+    ed_sb_s(r->err, raw);
+    ed_sb_s(r->err, "\n");
+}
+
+/* one line of the event stream. "data: {json}" carries a delta; anything else
+ * that is not a comment is part of an error body (curl printed an error page) */
+static void handle_line(Req *r)
+{
+    const char *p = ed_sb_str(r->line), *c, *e;
+    char perr[120];
+    EdJson *j;
+
+    if (!*p || *p == ':') return;
+    if (strncmp(p, "data:", 5)) { data_err(r, p); return; }
+    p += 5;
+    while (*p == ' ') p++;
+    if (!strncmp(p, "[DONE]", 6)) return;
+    j = ed_json_parse(p, -1, perr, sizeof perr);
+    if (!j) { data_err(r, p); return; }
+    e = ed_json_str(ed_json_path(j, "error.message"), NULL);
+    if (!e) e = ed_json_str(ed_json_get(j, "error"), NULL);     /* some servers send a plain string */
+    if (e && !r->emsg) r->emsg = strdup(e);
+    c = ed_json_str(ed_json_path(j, "choices.0.delta.content"), "");    /* null content: "" */
+    if (c[0]) {
+        r->got = 1;
+        ed_sb_s(r->text, c);
+        r->chunk(r, c);
+    }
+    ed_json_free(j);
+}
+
+static void req_feed(Req *r, int gen, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (b[i] == '\n') {
+            handle_line(r);
+            sb_reset(&r->line);
+            if (r->gen != gen) return;                  /* chunk() stopped the request */
+        } else if (b[i] != '\r') ed_sb_put(r->line, b + i, 1);
+    }
+}
+
+static void on_data(EdProc *p, const char *b, int n)
+{
+    Run *run = (Run *)ed_proc_user(p);
+    if (run->gen == run->r->gen) req_feed(run->r, run->gen, b, n);
+}
+
+static void on_exit_cb(EdProc *p, int status)
+{
+    Run *run = (Run *)ed_proc_user(p);
+    Req *r = run->r;
+
+    (void)status;
+    if (run->gen == r->gen) {                           /* not stopped or replaced meanwhile */
+        if (ed_sb_len(r->line)) handle_line(r);
+        r->proc = NULL;
+        r->gen++;
+        r->done(r);
+    }
+    free(run);
+}
+
+static int req_start(Req *r, const char *json, void (*chunk)(Req *, const char *), void (*done)(Req *))
+{
+    static const char *script =
+        "exec curl -sN --max-time 300 \"${EMC_LLM_URL:-https://openrouter.ai/api/v1/chat/completions}\""
+        " -H \"Authorization: Bearer $OPENROUTER_API_KEY\" -H 'X-Title: emc'"
+        " -H 'Content-Type: application/json' -d @-";
+    const char *argv[4];
+    EdProcOpts o;
+    Run *run;
 
     if (!getenv("OPENROUTER_API_KEY")) { ed_msg("llm: OPENROUTER_API_KEY is not set"); return 0; }
     req_stop(r);
     req_reset(r);
-    strcpy(r->body, "/tmp/emc-llm-XXXXXX");
-    f = mkstemp(r->body);
-    if (f < 0) { ed_msg("llm: cannot create temp file"); return 0; }
-    if (write(f, json, strlen(json)) < 0) { close(f); unlink(r->body); ed_msg("llm: write failed"); return 0; }
-    close(f);
-    if (pipe(out) < 0) { unlink(r->body); ed_msg("llm: pipe failed"); return 0; }
-    snprintf(cmd, sizeof cmd,
-             "exec curl -sN --max-time 300 \"${EMC_LLM_URL:-https://openrouter.ai/api/v1/chat/completions}\""
-             " -H \"Authorization: Bearer $OPENROUTER_API_KEY\" -H 'X-Title: emc'"
-             " -H 'Content-Type: application/json' -d @\"$EMC_LLM_BODY\"");
-    r->pid = fork();
-    if (r->pid < 0) { close(out[0]); close(out[1]); unlink(r->body); ed_msg("llm: fork failed"); return 0; }
-    if (r->pid == 0) {
-        dn = open("/dev/null", O_RDWR);
-        dup2(dn, 0);
-        dup2(out[1], 1);
-        dup2(dn, 2);
-        close(out[0]); close(out[1]);
-        setenv("EMC_LLM_BODY", r->body, 1);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-        _exit(127);
-    }
-    close(out[1]);
-    r->fd = out[0];
+    argv[0] = "sh"; argv[1] = "-c"; argv[2] = script; argv[3] = NULL;
+    run = (Run *)malloc(sizeof *run);
+    run->r = r;
+    run->gen = r->gen;
+    memset(&o, 0, sizeof o);
+    o.stdin_pipe = 1;
+    o.timeout_ms = 320000;              /* curl has its own 300 s limit; this is the backstop */
+    o.max_output = 16L * 1024 * 1024;
+    o.on_data = on_data;
+    o.on_exit = on_exit_cb;
+    o.user = run;
     r->chunk = chunk;
-    fcntl(r->fd, F_SETFL, O_NONBLOCK);
-    fcntl(r->fd, F_SETFD, FD_CLOEXEC);
-    ed_watch(r->fd, cb);
-    return 1;
-}
-
-static void handle_line(Req *r)
-{
-    const char *p = sb_str(&r->line), *c;
-    Sb d = { 0 };
-
-    if (!*p || *p == ':') return;
-    if (strncmp(p, "data:", 5)) { sb_s(&r->err, p); sb_s(&r->err, "\n"); return; }
-    p += 5;
-    while (*p == ' ') p++;
-    if (!strncmp(p, "[DONE]", 6)) return;
-    c = strstr(p, "\"content\":");
-    if (!c) {
-        if (strstr(p, "\"error\"")) { sb_s(&r->err, p); sb_s(&r->err, "\n"); }
-        return;
-    }
-    c += 10;
-    while (*c == ' ') c++;
-    if (*c != '"') return;                      /* null */
-    unq(c + 1, &d);
-    if (d.n) { r->got = 1; sb_put(&r->text, d.b, d.n); r->chunk(r, d.b); }
-    sb_free(&d);
-}
-
-/* read what curl has; returns 1 when the request is over */
-static int req_pump(Req *r)
-{
-    char b[4096];
-    int n, i;
-
-    for (;;) {
-        n = (int)read(r->fd, b, sizeof b);
-        if (n > 0) {
-            for (i = 0; i < n; i++) {
-                if (b[i] == '\n') { handle_line(r); r->line.n = 0; if (r->line.b) r->line.b[0] = 0; }
-                else if (b[i] != '\r') sb_put(&r->line, b + i, 1);
-            }
-            if (r->fd < 0) return 0;            /* chunk() stopped us */
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-        break;
-    }
-    if (r->line.n) handle_line(r);
-    ed_unwatch(r->fd);
-    close(r->fd);
-    r->fd = -1;
-    waitpid(r->pid, NULL, 0);
-    unlink(r->body);
+    r->done = done;
+    r->proc = ed_proc_start(argv, &o);
+    if (!r->proc) { free(run); ed_msg("llm: cannot start curl"); return 0; }
+    ed_proc_write(r->proc, json, (int)strlen(json));    /* the body goes through stdin */
+    ed_proc_close_stdin(r->proc);
     return 1;
 }
 
 static void report_error(Req *r)
 {
-    Sb m = { 0 };
-    char t[300];
-    const char *e = strstr(sb_str(&r->err), "\"message\":");
-    if (e) {
-        e += 10;
-        while (*e == ' ') e++;
-        if (*e == '"') unq(e + 1, &m);
+    char t[300], perr[80], *c;
+    const char *e = r->emsg;
+    EdJson *j = NULL;
+
+    if (!e && ed_sb_len(r->err)) {      /* a whole JSON error body, e.g. {"error":{"message":..}} */
+        j = ed_json_parse(ed_sb_str(r->err), ed_sb_len(r->err), perr, sizeof perr);
+        e = ed_json_str(ed_json_path(j, "error.message"), NULL);
+        if (!e) e = ed_json_str(ed_json_get(j, "error"), NULL);
     }
-    if (m.n) snprintf(t, sizeof t, "llm: %.280s", m.b);
-    else if (r->err.n) snprintf(t, sizeof t, "llm: %.280s", sb_str(&r->err));
+    if (e) snprintf(t, sizeof t, "llm: %.280s", e);
+    else if (ed_sb_len(r->err)) snprintf(t, sizeof t, "llm: %.280s", ed_sb_str(r->err));
     else snprintf(t, sizeof t, "llm: no response (curl installed? network? key?)");
-    for (e = t; *e; e++) if (*e == '\n') *(char *)e = ' ';
+    for (c = t; *c; c++) if (*c == '\n') *c = ' ';
     ed_msg(t);
-    sb_free(&m);
+    ed_json_free(j);
 }
 
 /* ---------- chat ---------- */
@@ -302,17 +242,15 @@ static void hist_push(int user, const char *t)
 
 static void chat_chunk(Req *r, const char *s) { (void)r; ed_buf_append(LLMBUF, s); }
 
-static void chat_cb(int fd)
+static void chat_done(Req *r)
 {
-    (void)fd;
-    if (!req_pump(&chat)) return;
-    if (chat.got) {
+    if (r->got) {
         ed_buf_append(LLMBUF, "\n\n## you\n");    /* type the reply here, C-c C-c */
-        if (pending_q) { hist_push(1, pending_q); hist_push(0, sb_str(&chat.text)); }
+        if (pending_q) { hist_push(1, pending_q); hist_push(0, ed_sb_str(r->text)); }
         ed_msg("llm: done");
     } else {
         ed_buf_append(LLMBUF, "[no answer]\n\n");
-        report_error(&chat);
+        report_error(r);
     }
     free(pending_q);
     pending_q = NULL;
@@ -321,11 +259,12 @@ static void chat_cb(int fd)
 /* send q. from_buf: q was typed under "## you" in *llm* itself */
 static void do_ask(const char *q, int from_buf)
 {
-    Sb o = { 0 }, u = { 0 };
-    char *t = NULL;
+    EdSb *u = ed_sb_new();
+    EdJw *w;
+    char *t = NULL, *body;
     int i, y1, x1;
 
-    if (chat.fd >= 0) { ed_msg("llm: still answering (M-x llm-stop)"); return; }
+    if (chat.proc) { ed_msg("llm: still answering (M-x llm-stop)"); ed_sb_free(u); return; }
     if (from_buf) {
         /* no file context: the conversation is the context */
     } else if (ed_mark_y() >= 0) {
@@ -337,39 +276,39 @@ static void do_ask(const char *q, int from_buf)
         if ((int)strlen(t) > CTX_MAX) { free(t); t = NULL; }
     }
     if (t && t[0]) {
-        sb_s(&u, "File: ");
-        sb_s(&u, ed_file()[0] ? ed_file() : ed_buf_cur());
-        sb_s(&u, "\n```\n");
-        sb_s(&u, t);
-        sb_s(&u, "\n```\n\n");
+        ed_sb_s(u, "File: ");
+        ed_sb_s(u, ed_file()[0] ? ed_file() : ed_buf_cur());
+        ed_sb_s(u, "\n```\n");
+        ed_sb_s(u, t);
+        ed_sb_s(u, "\n```\n\n");
     }
     free(t);
-    sb_s(&u, q);
-    sb_s(&o, "{\"model\":");
-    jstr(&o, chat_model());
-    sb_s(&o, ",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":");
-    jstr(&o, PROMPT_CHAT);
-    sb_s(&o, "}");
-    for (i = 0; i < nh; i++) {
-        sb_s(&o, hist[i].user ? ",{\"role\":\"user\",\"content\":" : ",{\"role\":\"assistant\",\"content\":");
-        jstr(&o, hist[i].t);
-        sb_s(&o, "}");
-    }
-    sb_s(&o, ",{\"role\":\"user\",\"content\":");
-    jstr(&o, sb_str(&u));
-    sb_s(&o, "}]}");
+    ed_sb_s(u, q);
+    w = ed_jw_new();
+    ed_jw_obj(w);
+    ed_jw_kstr(w, "model", chat_model());
+    ed_jw_key(w, "stream"); ed_jw_bool(w, 1);
+    ed_jw_key(w, "messages"); ed_jw_arr(w);
+    jmsg(w, "system", PROMPT_CHAT);
+    for (i = 0; i < nh; i++) jmsg(w, hist[i].user ? "user" : "assistant", hist[i].t);
+    jmsg(w, "user", ed_sb_str(u));
+    ed_jw_end(w);
+    ed_jw_end(w);
+    body = ed_jw_done(w);
+    ed_sb_free(u);
+    if (!body) { ed_msg("llm: could not build the request"); return; }
     if (!from_buf) {
         ed_buf_append(LLMBUF, "## you\n");
         ed_buf_append(LLMBUF, q);
         ed_show(LLMBUF);
     }
     ed_buf_append(LLMBUF, "\n\n## llm\n");
-    if (req_start(&chat, sb_str(&o), chat_cb, chat_chunk)) {
+    if (req_start(&chat, body, chat_chunk, chat_done)) {
         free(pending_q);
         pending_q = strdup(q);
         ed_msg("llm: asking...");
     }
-    sb_free(&o); sb_free(&u);
+    free(body);
 }
 
 static void ask(void)
@@ -381,24 +320,28 @@ static void ask(void)
 /* in *llm*: send everything under the last "## you" line */
 static void send_buf(void)
 {
-    Sb q = { 0 };
-    int y, i;
+    EdSb *q = ed_sb_new();
+    char *s;
+    int y, i, n;
     const char *l;
 
     for (y = ed_lines() - 1; y >= 0; y--)
         if (!strncmp(ed_line(y), "## you", 6)) break;
-    if (y < 0) { ed_msg("llm: no \"## you\" line (use C-c q)"); return; }
+    if (y < 0) { ed_msg("llm: no \"## you\" line (use C-c q)"); ed_sb_free(q); return; }
     for (i = y + 1; i < ed_lines(); i++) {
         l = ed_line(i);
         if (!strncmp(l, "## llm", 6)) break;
-        if (q.n) sb_s(&q, "\n");
-        sb_s(&q, l);
+        if (ed_sb_len(q)) ed_sb_s(q, "\n");
+        ed_sb_s(q, l);
     }
-    while (q.n > 0 && (q.b[q.n - 1] == '\n' || q.b[q.n - 1] == ' ')) q.b[--q.n] = 0;
-    if (!q.n) { ed_msg("llm: write something under ## you first"); return; }
+    s = strdup(ed_sb_str(q));
+    ed_sb_free(q);
+    n = (int)strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == ' ')) s[--n] = 0;
+    if (!n) { ed_msg("llm: write something under ## you first"); free(s); return; }
     ed_goto(ed_lines() - 1, ed_line_len(ed_lines() - 1));
-    do_ask(sb_str(&q), 1);
-    sb_free(&q);
+    do_ask(s, 1);
+    free(s);
 }
 
 /* ---------- inline completion ---------- */
@@ -439,23 +382,20 @@ static void ghost_clear(void)
 /* strip markdown fences a model may add; malloc'd */
 static char *clean(const char *s)
 {
-    Sb o = { 0 };
     const char *nl;
-    int n;
     char *r;
+    int n;
 
     if (!strncmp(s, "```", 3)) {
         nl = strchr(s, '\n');
         s = nl ? nl + 1 : s + strlen(s);
     }
-    sb_s(&o, s);
-    n = o.n;
-    while (n > 0 && (o.b[n - 1] == '\n' || o.b[n - 1] == ' ')) n--;
-    if (n >= 3 && !strncmp(o.b + n - 3, "```", 3)) n -= 3;
-    o.n = n;
-    if (o.b) o.b[n] = 0;
-    r = strdup(sb_str(&o));
-    sb_free(&o);
+    n = (int)strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == ' ')) n--;
+    if (n >= 3 && !strncmp(s + n - 3, "```", 3)) n -= 3;
+    r = (char *)malloc((size_t)n + 1);
+    memcpy(r, s, (size_t)n);
+    r[n] = 0;
     return r;
 }
 
@@ -484,14 +424,12 @@ static void comp_chunk(Req *r, const char *s)
     (void)s;
     cur_state(&now);
     if (!same(&now, &anchor)) { req_stop(r); return; }  /* typed on: drop it */
-    ghost_show(sb_str(&r->text));
+    ghost_show(ed_sb_str(r->text));
 }
 
-static void comp_cb(int fd)
+static void comp_done(Req *r)
 {
-    (void)fd;
-    if (!req_pump(&comp)) return;
-    if (!comp.got && comp.err.n) report_error(&comp);
+    if (!r->got && (ed_sb_len(r->err) || r->emsg)) report_error(r);
 }
 
 static void comp_cancel(void)
@@ -502,8 +440,9 @@ static void comp_cancel(void)
 
 static void comp_fire(void)
 {
-    Sb o = { 0 }, u = { 0 };
-    char *pre, *suf;
+    EdSb *u = ed_sb_new();
+    EdJw *w;
+    char *pre, *suf, *body;
     int y = ed_y(), x = ed_x(), y0 = y > 80 ? y - 80 : 0, y1 = y + 25, pl, sl;
     const char *m = getenv("EMC_LLM_COMPLETE_MODEL");
 
@@ -513,24 +452,30 @@ static void comp_fire(void)
     pl = (int)strlen(pre); sl = (int)strlen(suf);
     if (pl > 4000) memmove(pre, pre + pl - 4000, 4001);
     if (sl > 1500) suf[1500] = 0;
-    sb_s(&u, "File: ");
-    sb_s(&u, ed_file()[0] ? ed_file() : ed_buf_cur());
-    sb_s(&u, "\n");
-    sb_s(&u, pre);
-    sb_s(&u, "<CURSOR>");
-    sb_s(&u, suf);
+    ed_sb_s(u, "File: ");
+    ed_sb_s(u, ed_file()[0] ? ed_file() : ed_buf_cur());
+    ed_sb_s(u, "\n");
+    ed_sb_s(u, pre);
+    ed_sb_s(u, "<CURSOR>");
+    ed_sb_s(u, suf);
     free(pre); free(suf);
-    sb_s(&o, "{\"model\":");
-    jstr(&o, m && m[0] ? m : DEF_COMP);
-    sb_s(&o, ",\"stream\":true,\"max_tokens\":160,\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":");
-    jstr(&o, PROMPT_CODE_COMPLETION);
-    sb_s(&o, "},{\"role\":\"user\",\"content\":");
-    jstr(&o, sb_str(&u));
-    sb_s(&o, "}]}");
+    w = ed_jw_new();
+    ed_jw_obj(w);
+    ed_jw_kstr(w, "model", m && m[0] ? m : DEF_COMP);
+    ed_jw_key(w, "stream"); ed_jw_bool(w, 1);
+    ed_jw_kint(w, "max_tokens", 160);
+    ed_jw_kint(w, "temperature", 0);
+    ed_jw_key(w, "messages"); ed_jw_arr(w);
+    jmsg(w, "system", PROMPT_CODE_COMPLETION);
+    jmsg(w, "user", ed_sb_str(u));
+    ed_jw_end(w);
+    ed_jw_end(w);
+    body = ed_jw_done(w);
+    ed_sb_free(u);
     ghost_clear();
     cur_state(&anchor);
-    if (!req_start(&comp, sb_str(&o), comp_cb, comp_chunk)) auto_on = 0;
-    sb_free(&o); sb_free(&u);
+    if (!body || !req_start(&comp, body, comp_chunk, comp_done)) auto_on = 0;
+    free(body);
 }
 
 static int usable(void)
@@ -558,16 +503,16 @@ static void idle(void)
         const char *e = getenv("EMC_LLM_DELAY");
         delay = e && atoi(e) > 0 ? atoi(e) : 4;
     }
-    if (!ghost_on && comp.fd < 0 && !auto_on) return;
+    if (!ghost_on && !comp.proc && !auto_on) return;
     cur_state(&now);
     if (!same(&now, &last)) {
         last = now;
         quiet = 0;
         fired = 0;
-        if (ghost_on || comp.fd >= 0) comp_cancel();
+        if (ghost_on || comp.proc) comp_cancel();
         return;
     }
-    if (!auto_on || fired || comp.fd >= 0 || !usable()) return;
+    if (!auto_on || fired || comp.proc || !usable()) return;
     if (++quiet >= delay) { fired = 1; comp_fire(); }
 }
 
@@ -576,10 +521,10 @@ static int accept_ghost(void)
     State now;
     char *t;
 
-    if (!ghost_on && comp.fd < 0) return 0;
+    if (!ghost_on && !comp.proc) return 0;
     cur_state(&now);
     if (!same(&now, &anchor)) { comp_cancel(); return 0; }
-    if (comp.fd >= 0) { req_stop(&comp); ghost_show(sb_str(&comp.text)); }
+    if (comp.proc) { req_stop(&comp); ghost_show(ed_sb_str(comp.text)); }
     if (!ghost_text || !ghost_text[0]) { comp_cancel(); return 0; }
     t = ghost_text;
     ghost_text = NULL;

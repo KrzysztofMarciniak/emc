@@ -1,6 +1,15 @@
 /* misc.c - small helpers: errors, memory, growable buffers, messages. */
 #include "core.h"
 
+/* a watch that belongs to the core (the job pipe, child output), not to the script that happened to be running */
+void watch_add_core(int fd, void (*fn)(int))
+{
+    int saved = cur_owner;
+    cur_owner = 0;
+    ed_watch(fd, fn);
+    cur_owner = saved;
+}
+
 long mono_ms(void)
 {
     struct timespec t;

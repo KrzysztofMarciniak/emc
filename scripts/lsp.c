@@ -30,236 +30,21 @@
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 
 #define TAG 7
 #define HTAG 8
 enum { K_INIT = 1, K_DEF, K_HOVER, K_HOVERBUF, K_REFS, K_COMP, K_RENAME, K_FORMAT, K_AUTOFORMAT, K_HINTS };
 enum { NPEND = 32, NDOCS = 64, NJUMP = 32, NITEMS = 256, NDIAG = 256, NREFS = 300 };
 
-/* ---------- string builder ---------- */
+/* ---------- json: the core's ed_json_* (arena tree, freed with the root) ---------- */
 
-typedef struct { char *p; int n, cap; } SB;
+typedef EdJson J;
 
-static void sb_put(SB *b, const char *s, int n)
-{
-        if (b->n + n + 1 > b->cap) {
-                b->cap = (b->n + n + 1) * 2;
-                b->p   = realloc(b->p, (size_t)b->cap);
-        }
-        memcpy(b->p + b->n, s, (size_t)n);
-        b->n += n;
-        b->p[b->n] = 0;
-}
-static void sb_s(SB *b, const char *s) { sb_put(b, s, (int)strlen(s)); }
-static void sb_i(SB *b, int v) { char t[32]; snprintf(t, sizeof t, "%d", v); sb_s(b, t); }
-static const char *sb_str(SB *b) { if (!b->p) sb_s(b, ""); return b->p; }
-
-static void sb_q(SB *b, const char *s)
-{
-        char t[8];
-        sb_s(b, "\"");
-        for (; *s; s++) {
-                unsigned char c = (unsigned char)*s;
-                if (c == '"') sb_s(b, "\\\"");
-                else if (c == '\\') sb_s(b, "\\\\");
-                else if (c == '\n') sb_s(b, "\\n");
-                else if (c == '\r') sb_s(b, "\\r");
-                else if (c == '\t') sb_s(b, "\\t");
-                else if (c < 32) { snprintf(t, sizeof t, "\\u%04x", c); sb_s(b, t); }
-                else sb_put(b, s, 1);
-        }
-        sb_s(b, "\"");
-}
-
-/* ---------- json parser ---------- */
-
-typedef struct J { char t; double num; char *s; struct J **v; char **k; int n; } J;
-static const char *jp;
-
-static void jws(void) { while (*jp == ' ' || *jp == '\n' || *jp == '\r' || *jp == '\t') jp++; }
-static J *jnew(char t) { J *j = calloc(1, sizeof *j); j->t = t; return j; }
-
-static void jfree(J *j)
-{
-        int i;
-        if (!j) return;
-        free(j->s);
-        for (i = 0; i < j->n; i++) {
-                jfree(j->v[i]);
-                if (j->k) free(j->k[i]);
-        }
-        free(j->v);
-        free(j->k);
-        free(j);
-}
-
-static void jadd(J *a, char *key, J *v)
-{
-        a->v = realloc(a->v, sizeof(J *) * (size_t)(a->n + 1));
-        if (a->t == 'o') {
-                a->k = realloc(a->k, sizeof(char *) * (size_t)(a->n + 1));
-                a->k[a->n] = key;
-        }
-        a->v[a->n++] = v;
-}
-
-static int hex4(const char *p)
-{
-        int i, v = 0, c;
-        for (i = 0; i < 4; i++) {
-                c = (unsigned char)p[i];
-                if (c >= '0' && c <= '9') c -= '0';
-                else if (c >= 'a' && c <= 'f') c = c - 'a' + 10;
-                else if (c >= 'A' && c <= 'F') c = c - 'A' + 10;
-                else return -1;
-                v = v * 16 + c;
-        }
-        return v;
-}
-
-static void put_utf8(SB *b, unsigned cp)
-{
-        char t[4];
-        int n;
-        if (cp < 0x80) { t[0] = (char)cp; n = 1; }
-        else if (cp < 0x800) { t[0] = (char)(0xC0 | (cp >> 6)); t[1] = (char)(0x80 | (cp & 63)); n = 2; }
-        else if (cp < 0x10000) {
-                t[0] = (char)(0xE0 | (cp >> 12)); t[1] = (char)(0x80 | ((cp >> 6) & 63));
-                t[2] = (char)(0x80 | (cp & 63)); n = 3;
-        } else {
-                t[0] = (char)(0xF0 | (cp >> 18)); t[1] = (char)(0x80 | ((cp >> 12) & 63));
-                t[2] = (char)(0x80 | ((cp >> 6) & 63)); t[3] = (char)(0x80 | (cp & 63)); n = 4;
-        }
-        sb_put(b, t, n);
-}
-
-static char *jstr(void)
-{
-        SB b;
-        int cp, lo;
-        memset(&b, 0, sizeof b);
-        jp++;
-        while (*jp && *jp != '"') {
-                if (*jp == '\\') {
-                        jp++;
-                        switch (*jp) {
-                        case 'n': sb_put(&b, "\n", 1); break;
-                        case 't': sb_put(&b, "\t", 1); break;
-                        case 'r': sb_put(&b, "\r", 1); break;
-                        case 'b': sb_put(&b, "\b", 1); break;
-                        case 'f': sb_put(&b, "\f", 1); break;
-                        case 'u':
-                                cp = hex4(jp + 1);
-                                if (cp < 0) { sb_put(&b, "?", 1); break; }
-                                jp += 4;
-                                if (cp >= 0xD800 && cp < 0xDC00 && jp[1] == '\\' && jp[2] == 'u') {
-                                        lo = hex4(jp + 3);
-                                        if (lo >= 0xDC00 && lo < 0xE000) {
-                                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                                jp += 6;
-                                        }
-                                }
-                                put_utf8(&b, (unsigned)cp);
-                                break;
-                        case 0: continue;
-                        default: sb_put(&b, jp, 1); break;
-                        }
-                        jp++;
-                } else {
-                        sb_put(&b, jp, 1);
-                        jp++;
-                }
-        }
-        if (*jp == '"') jp++;
-        if (!b.p) sb_s(&b, "");
-        return b.p;
-}
-
-static J *jval(void)
-{
-        J *j, *v;
-        char *k, *e;
-        jws();
-        switch (*jp) {
-        case '{':
-                jp++;
-                j = jnew('o');
-                jws();
-                if (*jp == '}') { jp++; return j; }
-                for (;;) {
-                        jws();
-                        if (*jp != '"') break;
-                        k = jstr();
-                        jws();
-                        if (*jp != ':') { free(k); break; }
-                        jp++;
-                        v = jval();
-                        if (!v) { free(k); break; }
-                        jadd(j, k, v);
-                        jws();
-                        if (*jp == ',') { jp++; continue; }
-                        if (*jp == '}') { jp++; return j; }
-                        break;
-                }
-                jfree(j);
-                return NULL;
-        case '[':
-                jp++;
-                j = jnew('a');
-                jws();
-                if (*jp == ']') { jp++; return j; }
-                for (;;) {
-                        v = jval();
-                        if (!v) break;
-                        jadd(j, NULL, v);
-                        jws();
-                        if (*jp == ',') { jp++; continue; }
-                        if (*jp == ']') { jp++; return j; }
-                        break;
-                }
-                jfree(j);
-                return NULL;
-        case '"':
-                j = jnew('s');
-                j->s = jstr();
-                return j;
-        case 't':
-                if (strncmp(jp, "true", 4)) return NULL;
-                jp += 4; j = jnew('b'); j->num = 1; return j;
-        case 'f':
-                if (strncmp(jp, "false", 5)) return NULL;
-                jp += 5; return jnew('b');
-        case 'n':
-                if (strncmp(jp, "null", 4)) return NULL;
-                jp += 4; return jnew('n');
-        default:
-                if (*jp == '-' || isdigit((unsigned char)*jp)) {
-                        j = jnew('i');
-                        j->num = strtod(jp, &e);
-                        if (e == jp) { jfree(j); return NULL; }
-                        jp = e;
-                        return j;
-                }
-                return NULL;
-        }
-}
-
-static J *jget(J *o, const char *k)
-{
-        int i;
-        if (!o || o->t != 'o') return NULL;
-        for (i = 0; i < o->n; i++)
-                if (!strcmp(o->k[i], k)) return o->v[i];
-        return NULL;
-}
-static J *jat(J *a, int i) { return (a && a->t == 'a' && i >= 0 && i < a->n) ? a->v[i] : NULL; }
-static int jlen(J *a) { return (a && (a->t == 'a' || a->t == 'o')) ? a->n : 0; }
-static const char *jstrv(J *j) { return (j && j->t == 's') ? j->s : ""; }
-static int jint(J *j, int d) { return (j && j->t == 'i') ? (int)j->num : d; }
+static J *jget(J *o, const char *k) { return ed_json_get(o, k); }
+static J *jat(J *a, int i) { return ed_json_type(a) == ED_JARR ? ed_json_at(a, i) : NULL; }
+static int jlen(J *a) { int t = ed_json_type(a); return (t == ED_JARR || t == ED_JOBJ) ? ed_json_len(a) : 0; }
+static const char *jstrv(J *j) { return ed_json_str(j, ""); }
+static int jint(J *j, int d) { return (int)ed_json_int(j, d); }
 
 /* ---------- paths and uris ---------- */
 
@@ -268,45 +53,17 @@ static int pmax;                /* ed_get_max_path_length(), set by init() */
 static char *xdup(const char *s) { return strdup(s ? s : ""); }
 
 /* absolute path of f, symlinks resolved when f exists */
-static void path_abs(const char *f, char *out, int size)
-{
-        char tmp[pmax], cwd[pmax];
-        if (realpath(f, tmp)) { snprintf(out, (size_t)size, "%s", tmp); return; }
-        if (f[0] == '/') { snprintf(out, (size_t)size, "%s", f); return; }
-        if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
-        while (!strncmp(f, "./", 2)) f += 2;
-        snprintf(out, (size_t)size, "%s/%s", cwd, f);
-}
+static void path_abs(const char *f, char *out, int size) { ed_path_abs(f, out, size); }
 
 /* file:// uri of path, malloc'd */
 static char *uri_of(const char *path)
 {
-        SB b;
-        char t[8];
-        memset(&b, 0, sizeof b);
-        sb_s(&b, "file://");
-        for (; *path; path++) {
-                unsigned char c = (unsigned char)*path;
-                if (isalnum(c) || strchr("/._~-", c)) sb_put(&b, path, 1);
-                else { snprintf(t, sizeof t, "%%%02X", c); sb_s(&b, t); }
-        }
-        return b.p;
+        char *u = malloc(strlen(path) * 3 + 8);
+        ed_uri_from_path(path, u, (int)(strlen(path) * 3 + 8));
+        return u;
 }
 
-static void uri_path(const char *u, char *out, int size)
-{
-        int o = 0;
-        if (!strncmp(u, "file://", 7)) u += 7;
-        for (; *u && o < size - 1; u++) {
-                if (*u == '%' && isxdigit((unsigned char)u[1]) && isxdigit((unsigned char)u[2])) {
-                        char t[3];
-                        t[0] = u[1]; t[1] = u[2]; t[2] = 0;
-                        out[o++] = (char)strtol(t, NULL, 16);
-                        u += 2;
-                } else out[o++] = *u;
-        }
-        out[o] = 0;
-}
+static void uri_path(const char *u, char *out, int size) { ed_path_from_uri(u, out, size); }
 
 static int is_clike(const char *p)
 {
@@ -340,10 +97,12 @@ typedef struct { int y0, x0, y1, x1, sev; char msg[200]; } Diag;
 typedef struct { char *path; int version, mod, ndiag; Diag *diag; int hsent, hmod, hy; } Doc;
 typedef struct { char *path; int y, x; } Jump;
 
-static int spid, rfd = -1, wfd = -1, ready, tried, nextid = 1, registered;
+static EdProc *srv;                     /* clangd, NULL when not running */
+static int srv_gen;                     /* bumps when the server is dropped: its late callbacks are ignored */
+static int ready, tried, nextid = 1;
 static int autoformat_on, autoformat_init, hints_on = 1, nhints;
-static char *inb, *outb;
-static int inn, incap, outn, outcap;
+static char *inb;
+static int inn, incap;
 static Pend pend[NPEND];
 static Doc docs[NDOCS];
 static int ndocs, diag_gen, hl_gen = -1, hl_doc = -2;
@@ -358,61 +117,41 @@ static void server_gone(const char *why);
 
 /* ---------- sending ---------- */
 
-/* the pipe is non-blocking: what clangd does not take now waits in outb
- * and goes out on the next idle tick, so a busy server never freezes emc */
-static void flush_out(void)
-{
-        int w;
-        while (outn > 0 && wfd >= 0) {
-                w = (int)write(wfd, outb, (size_t)outn);
-                if (w > 0) {
-                        memmove(outb, outb + w, (size_t)(outn - w));
-                        outn -= w;
-                        continue;
-                }
-                if (w < 0 && (errno == EAGAIN || errno == EINTR)) return;
-                server_gone("lsp: lost connection to server");
-                return;
-        }
-}
-
-static void out_put(const char *s, int n)
-{
-        if (outn + n > outcap) {
-                outcap = (outn + n) * 2;
-                outb = realloc(outb, (size_t)outcap);
-        }
-        memcpy(outb + outn, s, (size_t)n);
-        outn += n;
-}
-
+/* ed_proc_write queues what clangd does not take now and never blocks, so a
+ * busy server never freezes emc */
 static void send_raw(const char *body)
 {
         char h[64];
-        if (wfd < 0) return;
+        if (!srv || !body) return;
         snprintf(h, sizeof h, "Content-Length: %d\r\n\r\n", (int)strlen(body));
-        out_put(h, (int)strlen(h));
-        out_put(body, (int)strlen(body));
-        flush_out();
+        if (!ed_proc_write(srv, h, (int)strlen(h)) || !ed_proc_write(srv, body, (int)strlen(body)))
+                server_gone("lsp: lost connection to server");
+}
+
+/* {"jsonrpc":"2.0", ["id":id,] "method":method, "params":params}; params is JSON text */
+static char *envelope(int id, const char *method, const char *params)
+{
+        EdJw *w = ed_jw_new();
+        ed_jw_obj(w);
+        ed_jw_kstr(w, "jsonrpc", "2.0");
+        if (id) ed_jw_kint(w, "id", id);
+        ed_jw_kstr(w, "method", method);
+        ed_jw_key(w, "params");
+        ed_jw_raw(w, params);
+        ed_jw_end(w);
+        return ed_jw_done(w);
 }
 
 static void notify(const char *method, const char *params)
 {
-        SB b;
-        memset(&b, 0, sizeof b);
-        sb_s(&b, "{\"jsonrpc\":\"2.0\",\"method\":");
-        sb_q(&b, method);
-        sb_s(&b, ",\"params\":");
-        sb_s(&b, params);
-        sb_s(&b, "}");
-        send_raw(b.p);
-        free(b.p);
+        char *b = envelope(0, method, params);
+        send_raw(b);
+        free(b);
 }
 
 static int request(const char *method, const char *params, int kind)
 {
-        SB b;
-        char p[pmax];
+        char p[pmax], *b;
         int i, id = nextid++;
         for (i = 0; i < NPEND && pend[i].id; i++)
                 ;
@@ -424,16 +163,9 @@ static int request(const char *method, const char *params, int kind)
         pend[i].x    = ed_x();
         pend[i].mod  = ed_modcount();
         pend[i].path = cur_path(p, sizeof p) ? xdup(p) : NULL;
-        memset(&b, 0, sizeof b);
-        sb_s(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
-        sb_i(&b, id);
-        sb_s(&b, ",\"method\":");
-        sb_q(&b, method);
-        sb_s(&b, ",\"params\":");
-        sb_s(&b, params);
-        sb_s(&b, "}");
-        send_raw(b.p);
-        free(b.p);
+        b = envelope(id, method, params);
+        send_raw(b);
+        free(b);
         return id;
 }
 
@@ -447,36 +179,40 @@ static int pend_ok(Pend *p, int need_pos)
         return 1;
 }
 
-static char *doc_params(const char *path, const char *extra)
+/* params objects are built open: {"textDocument":{"uri":..}  and the caller may add
+ * members (position, range, options ...) before params_end() closes and returns them */
+static EdJw *doc_begin(const char *path)
 {
-        SB b;
         char *uri = uri_of(path);
-        memset(&b, 0, sizeof b);
-        sb_s(&b, "{\"textDocument\":{\"uri\":");
-        sb_q(&b, uri);
-        sb_s(&b, "}");
-        if (extra) sb_s(&b, extra);
-        sb_s(&b, "}");
+        EdJw *w = ed_jw_new();
+        ed_jw_obj(w);
+        ed_jw_key(w, "textDocument");
+        ed_jw_obj(w);
+        ed_jw_kstr(w, "uri", uri);
+        ed_jw_end(w);
         free(uri);
-        return b.p;
+        return w;
 }
 
-static char *pos_params(const char *extra)
+/* ... plus "position": the cursor */
+static EdJw *pos_begin(void)
 {
-        SB b, e;
-        char path[pmax], *r;
-        memset(&b, 0, sizeof b);
-        memset(&e, 0, sizeof e);
+        char path[pmax];
+        EdJw *w;
         cur_path(path, sizeof path);
-        sb_s(&e, ",\"position\":{\"line\":");
-        sb_i(&e, ed_y());
-        sb_s(&e, ",\"character\":");
-        sb_i(&e, ed_x());
-        sb_s(&e, "}");
-        if (extra) sb_s(&e, extra);
-        r = doc_params(path, sb_str(&e));
-        free(e.p);
-        return r;
+        w = doc_begin(path);
+        ed_jw_key(w, "position");
+        ed_jw_obj(w);
+        ed_jw_kint(w, "line", ed_y());
+        ed_jw_kint(w, "character", ed_x());
+        ed_jw_end(w);
+        return w;
+}
+
+static char *params_end(EdJw *w)
+{
+        ed_jw_end(w);
+        return ed_jw_done(w);
 }
 
 /* ---------- document sync ---------- */
@@ -498,9 +234,9 @@ static int cur_doc(void)
 
 static void sync_doc(void)
 {
-        char path[pmax], *text, *uri;
+        char path[pmax], *text, *uri, *params;
         int i;
-        SB b;
+        EdJw *w;
 
         if (!ready || !cur_path(path, sizeof path) || !is_clike(path)) return;
         i = find_doc(path);
@@ -517,34 +253,38 @@ static void sync_doc(void)
         docs[i].mod = ed_modcount();
         text = ed_text();
         uri  = uri_of(path);
-        memset(&b, 0, sizeof b);
+        w = ed_jw_new();
+        ed_jw_obj(w);
+        ed_jw_key(w, "textDocument");
+        ed_jw_obj(w);
+        ed_jw_kstr(w, "uri", uri);
         if (docs[i].version == 1) {
-                sb_s(&b, "{\"textDocument\":{\"uri\":");
-                sb_q(&b, uri);
-                sb_s(&b, ",\"languageId\":");
-                sb_q(&b, lang_of(path));
-                sb_s(&b, ",\"version\":1,\"text\":");
-                sb_q(&b, text);
-                sb_s(&b, "}}");
-                notify("textDocument/didOpen", b.p);
+                ed_jw_kstr(w, "languageId", lang_of(path));
+                ed_jw_kint(w, "version", 1);
+                ed_jw_kstr(w, "text", text);
+                ed_jw_end(w);
+                params = params_end(w);
+                notify("textDocument/didOpen", params);
         } else {
-                sb_s(&b, "{\"textDocument\":{\"uri\":");
-                sb_q(&b, uri);
-                sb_s(&b, ",\"version\":");
-                sb_i(&b, docs[i].version);
-                sb_s(&b, "},\"contentChanges\":[{\"text\":");
-                sb_q(&b, text);
-                sb_s(&b, "}]}");
-                notify("textDocument/didChange", b.p);
+                ed_jw_kint(w, "version", docs[i].version);
+                ed_jw_end(w);
+                ed_jw_key(w, "contentChanges");
+                ed_jw_arr(w);
+                ed_jw_obj(w);
+                ed_jw_kstr(w, "text", text);
+                ed_jw_end(w);
+                ed_jw_end(w);
+                params = params_end(w);
+                notify("textDocument/didChange", params);
         }
-        free(b.p);
+        free(params);
         free(uri);
         free(text);
 }
 
 static void close_doc(int i)
 {
-        char *p = doc_params(docs[i].path, NULL);
+        char *p = params_end(doc_begin(docs[i].path));
         notify("textDocument/didClose", p);
         free(p);
         free(docs[i].path);
@@ -702,16 +442,7 @@ static int loc_of(J *l, char *path, int psz, int *y, int *x)
         return 1;
 }
 
-static void rel_path(const char *p, char *out, int size)
-{
-        char cwd[pmax];
-        size_t n;
-        if (getcwd(cwd, sizeof cwd)) {
-                n = strlen(cwd);
-                if (!strncmp(p, cwd, n) && p[n] == '/') { snprintf(out, (size_t)size, "%s", p + n + 1); return; }
-        }
-        snprintf(out, (size_t)size, "%s", p);
-}
+static void rel_path(const char *p, char *out, int size) { ed_path_rel(p, NULL, out, size); }
 
 static void src_line(const char *path, int want, char *out, int size)
 {
@@ -815,11 +546,11 @@ static void apply_ws_edit(J *we)
         char m[128];
 
         if (!cur_path(cur, sizeof cur)) cur[0] = 0;
-        if (ch && ch->t == 'o')
-                for (i = 0; i < ch->n; i++) {
-                        uri_path(ch->k[i], path, sizeof path);
+        if (ed_json_type(ch) == ED_JOBJ)
+                for (i = 0; i < jlen(ch); i++) {
+                        uri_path(ed_json_key(ch, i), path, sizeof path);
                         here = cur[0] && !strcmp(path, cur);
-                        n = apply_edits(path, ch->v[i], here ? &oy : NULL, here ? &ox : NULL);
+                        n = apply_edits(path, ed_json_at(ch, i), here ? &oy : NULL, here ? &ox : NULL);
                         if (n) { total += n; files++; }
                 }
         for (i = 0; i < jlen(dc); i++) {
@@ -857,17 +588,17 @@ static int is_word(int c) { return isalnum((unsigned char)c) || c == '_'; }
  * call_follows (a '(' is already after the cursor): keep only the name. */
 static char *snippet(const char *s, int call_follows, int *off)
 {
-        SB b;
+        EdSb *b = ed_sb_new();
+        char *r;
         int depth = 0;
-        memset(&b, 0, sizeof b);
         *off = -1;
         for (; *s; s++) {
-                if (*s == '\\' && s[1]) { s++; sb_put(&b, s, 1); continue; }
+                if (*s == '\\' && s[1]) { s++; ed_sb_put(b, s, 1); continue; }
                 if (*s == '(' && call_follows) break;
                 if (*s == '$' && (s[1] == '{' || isdigit((unsigned char)s[1]))) {
                         const char *p = s + 1 + (s[1] == '{');
                         int zero = (*p == '0' && !isdigit((unsigned char)p[1]));
-                        if (*off < 0) *off = b.n;
+                        if (*off < 0) *off = ed_sb_len(b);
                         if (!zero) break;
                         if (s[1] == '{') { while (s[1] && *s != '}') s++; }
                         else { while (isdigit((unsigned char)s[1])) s++; }
@@ -875,11 +606,12 @@ static char *snippet(const char *s, int call_follows, int *off)
                 }
                 if (*s == '(') depth++;
                 else if (*s == ')' && depth > 0) depth--;
-                sb_put(&b, s, 1);
+                ed_sb_put(b, s, 1);
         }
-        while (depth-- > 0) sb_put(&b, ")", 1);
-        sb_str(&b);
-        return b.p;
+        while (depth-- > 0) ed_sb_put(b, ")", 1);
+        r = strdup(ed_sb_str(b));
+        ed_sb_free(b);
+        return r;
 }
 
 static void apply_item(Item *it)
@@ -924,7 +656,7 @@ static int has_prefix(const char *s, const char *p, int n, int icase)
  * them in the message line; TAB again once more is typed. */
 static void on_completion(J *res, Pend *p)
 {
-        J *arr = (res && res->t == 'o') ? jget(res, "items") : res, *it, *te, *r;
+        J *arr = (ed_json_type(res) == ED_JOBJ) ? jget(res, "items") : res, *it, *te, *r;
         int i, j, n = jlen(arr), y = ed_y(), x = ed_x(), s0, plen, nm = 0, pass, lcp, len;
         int match[NITEMS];
         const char *ln = ed_line(y), *lab, *ft, *txt;
@@ -1001,40 +733,51 @@ static void on_completion(J *res, Pend *p)
 
 /* ---------- hover ---------- */
 
-static void hover_text(J *res, SB *out)
+static void hover_text(J *res, EdSb *out)
 {
         J *c = jget(res, "contents"), *e;
-        int i;
+        int i, t = ed_json_type(c);
         if (!c) return;
-        if (c->t == 's') sb_s(out, c->s);
-        else if (c->t == 'o') sb_s(out, jstrv(jget(c, "value")));
-        else if (c->t == 'a')
-                for (i = 0; i < c->n; i++) {
-                        e = c->v[i];
-                        if (i) sb_s(out, "\n");
-                        sb_s(out, e->t == 's' ? e->s : jstrv(jget(e, "value")));
+        if (t == ED_JSTR) ed_sb_s(out, jstrv(c));
+        else if (t == ED_JOBJ) ed_sb_s(out, jstrv(jget(c, "value")));
+        else if (t == ED_JARR)
+                for (i = 0; i < jlen(c); i++) {
+                        e = jat(c, i);
+                        if (i) ed_sb_s(out, "\n");
+                        ed_sb_s(out, ed_json_type(e) == ED_JSTR ? jstrv(e) : jstrv(jget(e, "value")));
                 }
 }
 
+/* C-c H: the text in the *lsp* window. C-c h: in a floating window next to the
+ * cursor (closes on the next key); one line on the message line if no float fits */
 static void on_hover(J *res, int full)
 {
-        SB t, o;
-        char *l, *nx;
-        memset(&t, 0, sizeof t);
-        memset(&o, 0, sizeof o);
-        hover_text(res, &t);
-        if (!t.p || !t.p[0]) { ed_msg("lsp: no hover info"); free(t.p); return; }
-        for (l = t.p; l; l = nx) {
+        EdSb *tb = ed_sb_new(), *o = ed_sb_new(), *lines = ed_sb_new();
+        char *t, *l, *nx;
+        hover_text(res, tb);
+        t = strdup(ed_sb_str(tb));              /* split in place below */
+        ed_sb_free(tb);
+        if (!t[0]) { ed_msg("lsp: no hover info"); free(t); ed_sb_free(o); return; }
+        for (l = t; l; l = nx) {
                 nx = strchr(l, '\n');
                 if (nx) *nx++ = 0;
                 if (!strncmp(l, "```", 3)) continue;
-                if (full) { sb_s(&o, l); sb_s(&o, "\n"); }
-                else if (l[0]) { if (o.n) sb_s(&o, " "); sb_s(&o, l); }
+                if (full) { ed_sb_s(o, l); ed_sb_s(o, "\n"); }
+                else if (l[0]) {
+                        if (ed_sb_len(o)) ed_sb_s(o, " ");
+                        ed_sb_s(o, l);
+                        ed_sb_s(lines, l);
+                        ed_sb_s(lines, "\n");
+                }
         }
-        if (full) { ed_buf_set("*lsp*", sb_str(&o)); ed_show("*lsp*"); }
-        else ed_msg(sb_str(&o));
-        free(t.p);
-        free(o.p);
+        if (full) { ed_buf_set("*lsp*", ed_sb_str(o)); ed_show("*lsp*"); }
+        else {
+                ed_buf_set("*hover*", ed_sb_str(lines));
+                if (!ed_float_at_cursor("*hover*", ED_FLOAT_BORDER | ED_FLOAT_WRAP)) ed_msg(ed_sb_str(o));
+        }
+        free(t);
+        ed_sb_free(o);
+        ed_sb_free(lines);
 }
 
 /* ---------- formatting / autoformat ---------- */
@@ -1042,8 +785,16 @@ static void on_hover(J *res, int full)
 static void send_format(int kind)
 {
         char path[pmax], *p;
+        EdJw *w;
         cur_path(path, sizeof path);
-        p = doc_params(path, ",\"options\":{\"tabSize\":8,\"insertSpaces\":true}");
+        w = doc_begin(path);
+        ed_jw_key(w, "options");
+        ed_jw_obj(w);
+        ed_jw_kint(w, "tabSize", 8);
+        ed_jw_key(w, "insertSpaces");
+        ed_jw_bool(w, 1);
+        ed_jw_end(w);
+        p = params_end(w);
         request("textDocument/formatting", p, kind);
         free(p);
 }
@@ -1086,8 +837,8 @@ static void hint_text(J *lab, char *out, int size)
 {
         int i, n = 0, k;
         const char *v;
-        if (lab && lab->t == 's') {
-                snprintf(out, (size_t)size, "%s", lab->s);
+        if (ed_json_type(lab) == ED_JSTR) {
+                snprintf(out, (size_t)size, "%s", jstrv(lab));
         } else {
                 out[0] = 0;
                 for (i = 0; i < jlen(lab); i++) {
@@ -1127,7 +878,7 @@ static void on_response(Pend *p, J *res, J *err)
 {
         char path[pmax], rel[pmax], src[256], m[pmax + 400];
         int y, x, i, n;
-        SB b;
+        EdSb *b;
 
         if (err) {
                 if (p->kind == K_HINTS) {       /* quiet; no support = stop asking */
@@ -1151,8 +902,8 @@ static void on_response(Pend *p, J *res, J *err)
                 ed_msg("lsp: clangd ready");
                 break;
         case K_DEF:
-                if (res && res->t == 'a') res = jat(res, 0);
-                if (!res || res->t != 'o' || !loc_of(res, path, sizeof path, &y, &x)) {
+                if (ed_json_type(res) == ED_JARR) res = jat(res, 0);
+                if (ed_json_type(res) != ED_JOBJ || !loc_of(res, path, sizeof path, &y, &x)) {
                         ed_msg("lsp: no definition found");
                         break;
                 }
@@ -1164,23 +915,23 @@ static void on_response(Pend *p, J *res, J *err)
         case K_REFS:
                 n = jlen(res);
                 if (!n) { ed_msg("lsp: no references"); break; }
-                memset(&b, 0, sizeof b);
+                b = ed_sb_new();
                 for (i = 0; i < n && i < NREFS; i++) {
                         if (!loc_of(jat(res, i), path, sizeof path, &y, &x)) continue;
                         rel_path(path, rel, sizeof rel);
                         src_line(path, y, src, sizeof src);
                         snprintf(m, sizeof m, "%s:%d:%d: %s\n", rel, y + 1, x + 1, src);
-                        sb_s(&b, m);
+                        ed_sb_s(b, m);
                 }
-                ed_buf_set("*references*", sb_str(&b));
+                ed_buf_set("*references*", ed_sb_str(b));
                 ed_show("*references*");
                 snprintf(m, sizeof m, "lsp: %d references (C-x o, then M-RET to visit)", n);
                 ed_msg(m);
-                free(b.p);
+                ed_sb_free(b);
                 break;
         case K_COMP: on_completion(res, p); break;
         case K_RENAME:
-                if (!res || res->t != 'o') { ed_msg("lsp: nothing to rename"); break; }
+                if (ed_json_type(res) != ED_JOBJ) { ed_msg("lsp: nothing to rename"); break; }
                 apply_ws_edit(res);
                 break;
         case K_FORMAT:
@@ -1219,25 +970,31 @@ static void dispatch(char *body)
         J *m, *id, *method, *r, *e;
         int i, num;
         Pend p;
-        SB b;
+        char err[80], *reply;
+        EdJw *w;
 
-        jp = body;
-        m  = jval();
+        m = ed_json_parse(body, -1, err, sizeof err);
         if (!m) return;
         id     = jget(m, "id");
         method = jget(m, "method");
         if (method && id) {             /* request from the server: answer "nothing" */
-                memset(&b, 0, sizeof b);
-                sb_s(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
-                if (id->t == 's') sb_q(&b, id->s); else sb_i(&b, (int)id->num);
-                sb_s(&b, ",\"result\":null}");
-                send_raw(b.p);
-                free(b.p);
+                w = ed_jw_new();
+                ed_jw_obj(w);
+                ed_jw_kstr(w, "jsonrpc", "2.0");
+                ed_jw_key(w, "id");
+                if (ed_json_type(id) == ED_JSTR) ed_jw_str(w, jstrv(id));
+                else ed_jw_int(w, ed_json_int(id, 0));
+                ed_jw_key(w, "result");
+                ed_jw_null(w);
+                ed_jw_end(w);
+                reply = ed_jw_done(w);
+                send_raw(reply);
+                free(reply);
         } else if (method) {
-                if (method->t == 's' && !strcmp(method->s, "textDocument/publishDiagnostics"))
+                if (ed_json_type(method) == ED_JSTR && !strcmp(jstrv(method), "textDocument/publishDiagnostics"))
                         on_diag(jget(m, "params"));
         } else if (id) {
-                num = (int)id->num;
+                num = (int)ed_json_int(id, 0);
                 for (i = 0; i < NPEND; i++)
                         if (pend[i].id == num) break;
                 if (i < NPEND) {
@@ -1250,7 +1007,7 @@ static void dispatch(char *body)
                         free(p.path);
                 }
         }
-        jfree(m);
+        ed_json_free(m);
 }
 
 static void parse_frames(void)
@@ -1283,27 +1040,18 @@ static void parse_frames(void)
         }
 }
 
-static void srv_read(int fd)
+/* clangd's output, as the core reads it from the pipe */
+static void srv_data(EdProc *p, const char *b, int n)
 {
-        char b[8192];
-        int n;
-        for (;;) {
-                n = (int)read(fd, b, sizeof b);
-                if (n > 0) {
-                        if (inn + n + 1 > incap) {
-                                incap = (inn + n + 1) * 2;
-                                inb   = realloc(inb, (size_t)incap);
-                        }
-                        memcpy(inb + inn, b, (size_t)n);
-                        inn += n;
-                        inb[inn] = 0;
-                        continue;
-                }
-                if (n == 0) { server_gone(NULL); return; }
-                break;
+        if ((int)(long)ed_proc_user(p) != srv_gen) return;      /* a server we already dropped */
+        if (inn + n + 1 > incap) {
+                incap = (inn + n + 1) * 2;
+                inb   = realloc(inb, (size_t)incap);
         }
+        memcpy(inb + inn, b, (size_t)n);
+        inn += n;
+        inb[inn] = 0;
         parse_frames();
-        flush_out();
 }
 
 /* ---------- process ---------- */
@@ -1322,16 +1070,10 @@ static void reset_docs(void)
 static void server_gone(const char *why)
 {
         int was_ready = ready;
-        if (rfd >= 0) { ed_unwatch(rfd); close(rfd); }
-        if (wfd >= 0) close(wfd);
-        rfd = wfd = -1;
-        if (spid > 0) { kill(spid, SIGTERM); waitpid(spid, NULL, 0); }
-        spid = 0;
+        if (srv) { srv_gen++; ed_proc_stop(srv); srv = NULL; }
         ready = 0;
         free(inb);
         inb = NULL; inn = incap = 0;
-        free(outb);
-        outb = NULL; outn = outcap = 0;
         reset_docs();
         ed_hl_clear(TAG);
         ed_virt_clear(HTAG);
@@ -1339,58 +1081,56 @@ static void server_gone(const char *why)
         else ed_msg(was_ready ? "lsp: server exited" : "lsp: clangd failed to start (install it or set EMC_CLANGD)");
 }
 
-static void cleanup(void) { if (spid > 0) kill(spid, SIGTERM); }
+static void srv_exit(EdProc *p, int status)
+{
+        (void)status;
+        if ((int)(long)ed_proc_user(p) != srv_gen) return;      /* we stopped it ourselves */
+        srv = NULL;
+        server_gone(NULL);
+}
 
 static int server_start(void)
 {
-        int in[2], out[2], n = 0;
-        char cmd[512], *argv[24], *t, *uri;
-        const char *e = getenv("EMC_CLANGD");
-        char cwd[pmax];
-        SB p;
+        int n = 0;
+        char cmd[512], *t, *uri, *params, cwd[pmax];
+        const char *argv[24], *e = getenv("EMC_CLANGD");
+        EdProcOpts o;
+        EdJw *w;
 
-        if (spid > 0) return 1;
+        if (srv) return 1;
         snprintf(cmd, sizeof cmd, "%s", (e && e[0]) ? e : "clangd --header-insertion=never --fallback-style=Google");
         for (t = strtok(cmd, " "); t && n < 23; t = strtok(NULL, " ")) argv[n++] = t;
         argv[n] = NULL;
         if (!n) { ed_msg("lsp: EMC_CLANGD is empty"); return 0; }
-        if (pipe(in) < 0 || pipe(out) < 0) { ed_msg("lsp: pipe failed"); return 0; }
-        spid = fork();
-        if (spid < 0) { spid = 0; ed_msg("lsp: fork failed"); return 0; }
-        if (spid == 0) {
-                int dn = open("/dev/null", O_WRONLY);
-                dup2(in[0], 0);
-                dup2(out[1], 1);
-                if (dn >= 0) dup2(dn, 2);
-                close(in[0]); close(in[1]); close(out[0]); close(out[1]);
-                execvp(argv[0], argv);
-                _exit(127);
-        }
-        close(in[0]);
-        close(out[1]);
-        rfd = out[0];
-        wfd = in[1];
-        fcntl(rfd, F_SETFL, O_NONBLOCK);
-        fcntl(wfd, F_SETFL, O_NONBLOCK);
-        fcntl(rfd, F_SETFD, FD_CLOEXEC);
-        fcntl(wfd, F_SETFD, FD_CLOEXEC);
-        if (!registered) { atexit(cleanup); registered = 1; }
+        memset(&o, 0, sizeof o);
+        o.stdin_pipe = 1;               /* the protocol goes through stdin / stdout; stderr is dropped */
+        o.max_output = -1;              /* a server lives for hours: no output cap */
+        o.on_data = srv_data;
+        o.on_exit = srv_exit;
+        o.user = (void *)(long)++srv_gen;
+        srv = ed_proc_start(argv, &o);
+        if (!srv) { ed_msg("lsp: cannot start clangd (install it or set EMC_CLANGD)"); return 0; }
         tried = 1;
-        ed_watch(rfd, srv_read);
 
         if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
         uri = uri_of(cwd);
-        memset(&p, 0, sizeof p);
-        sb_s(&p, "{\"processId\":");
-        sb_i(&p, (int)getpid());
-        sb_s(&p, ",\"clientInfo\":{\"name\":\"emc\"},\"rootUri\":");
-        sb_q(&p, uri);
-        sb_s(&p, ",\"capabilities\":{\"offsetEncoding\":[\"utf-8\"],\"general\":{\"positionEncodings\":[\"utf-8\"]},"
-                 "\"textDocument\":{\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},"
-                 "\"completion\":{\"completionItem\":{\"snippetSupport\":true}},"
-                 "\"definition\":{},\"references\":{},\"rename\":{},\"formatting\":{},\"inlayHint\":{}}}}");
-        request("initialize", p.p, K_INIT);
-        free(p.p);
+        w = ed_jw_new();
+        ed_jw_obj(w);
+        ed_jw_kint(w, "processId", (long)getpid());
+        ed_jw_key(w, "clientInfo");
+        ed_jw_obj(w);
+        ed_jw_kstr(w, "name", "emc");
+        ed_jw_end(w);
+        ed_jw_kstr(w, "rootUri", uri);
+        ed_jw_key(w, "capabilities");
+        ed_jw_raw(w, "{\"offsetEncoding\":[\"utf-8\"],\"general\":{\"positionEncodings\":[\"utf-8\"]},"
+                     "\"textDocument\":{\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},"
+                     "\"completion\":{\"completionItem\":{\"snippetSupport\":true}},"
+                     "\"definition\":{},\"references\":{},\"rename\":{},\"formatting\":{},\"inlayHint\":{}}}");
+        ed_jw_end(w);
+        params = ed_jw_done(w);
+        request("initialize", params, K_INIT);
+        free(params);
         free(uri);
         return 1;
 }
@@ -1400,7 +1140,8 @@ static int server_start(void)
 static void request_hints(int ci)
 {
         Doc *dc = &docs[ci];
-        char *p, ex[200];
+        char *p;
+        EdJw *w;
         int y = ed_y(), r = ed_rows(), y0, y1;
         if (!hints_on) return;
         if (dc->hsent && dc->hmod == ed_modcount() && (ed_lines() <= 4001 || abs(y - dc->hy) <= r)) return;
@@ -1412,9 +1153,21 @@ static void request_hints(int ci)
                 if (y0 < 0) y0 = 0;
                 if (y1 > ed_lines() - 1) y1 = ed_lines() - 1;
         }
-        snprintf(ex, sizeof ex, ",\"range\":{\"start\":{\"line\":%d,\"character\":0},"
-                 "\"end\":{\"line\":%d,\"character\":%d}}", y0, y1, ed_line_len(y1));
-        p = doc_params(dc->path, ex);
+        w = doc_begin(dc->path);
+        ed_jw_key(w, "range");
+        ed_jw_obj(w);
+        ed_jw_key(w, "start");
+        ed_jw_obj(w);
+        ed_jw_kint(w, "line", y0);
+        ed_jw_kint(w, "character", 0);
+        ed_jw_end(w);
+        ed_jw_key(w, "end");
+        ed_jw_obj(w);
+        ed_jw_kint(w, "line", y1);
+        ed_jw_kint(w, "character", ed_line_len(y1));
+        ed_jw_end(w);
+        ed_jw_end(w);
+        p = params_end(w);
         request("textDocument/inlayHint", p, K_HINTS);
         free(p);
         dc->hsent = 1;
@@ -1430,14 +1183,13 @@ static void idle(void)
         int ci, y, x, k;
         const char *e;
 
-        if (!spid && !tried && cur_path(p, sizeof p) && is_clike(p)) {
+        if (!srv && !tried && cur_path(p, sizeof p) && is_clike(p)) {
                 e = getenv("EMC_LSP");
                 tried = 1;
                 if (!e || strcmp(e, "0")) server_start();
                 return;
         }
         if (!ready) return;
-        flush_out();
         if (ed_buf_count() != nbufs_seen) {
                 nbufs_seen = ed_buf_count();
                 prune_docs();
@@ -1466,7 +1218,7 @@ static int ensure(void)
 {
         char p[pmax];
         if (!cur_path(p, sizeof p) || !is_clike(p)) { ed_msg("lsp: not a C/C++ file buffer"); return 0; }
-        if (!spid) {
+        if (!srv) {
                 if (server_start()) ed_msg("lsp: starting clangd, try again in a moment");
                 return 0;
         }
@@ -1475,20 +1227,33 @@ static int ensure(void)
         return 1;
 }
 
-static void simple(const char *method, int kind, const char *extra)
+/* a request about the cursor position. variant 1: references (with the
+ * declaration), variant 2: rename (newName = arg) */
+static void simple(const char *method, int kind, int variant, const char *arg)
 {
         char *p;
+        EdJw *w;
         if (!ensure()) return;
-        p = pos_params(extra);
+        w = pos_begin();
+        if (variant == 1) {
+                ed_jw_key(w, "context");
+                ed_jw_obj(w);
+                ed_jw_key(w, "includeDeclaration");
+                ed_jw_bool(w, 1);
+                ed_jw_end(w);
+        } else if (variant == 2) {
+                ed_jw_kstr(w, "newName", arg);
+        }
+        p = params_end(w);
         request(method, p, kind);
         free(p);
 }
 
-static void lsp_def(void) { simple("textDocument/definition", K_DEF, NULL); }
-static void lsp_hover(void) { simple("textDocument/hover", K_HOVER, NULL); }
-static void lsp_hover_buf(void) { simple("textDocument/hover", K_HOVERBUF, NULL); }
-static void lsp_refs(void) { simple("textDocument/references", K_REFS, ",\"context\":{\"includeDeclaration\":true}"); }
-static void lsp_complete(void) { simple("textDocument/completion", K_COMP, NULL); }
+static void lsp_def(void) { simple("textDocument/definition", K_DEF, 0, NULL); }
+static void lsp_hover(void) { simple("textDocument/hover", K_HOVER, 0, NULL); }
+static void lsp_hover_buf(void) { simple("textDocument/hover", K_HOVERBUF, 0, NULL); }
+static void lsp_refs(void) { simple("textDocument/references", K_REFS, 1, NULL); }
+static void lsp_complete(void) { simple("textDocument/completion", K_COMP, 0, NULL); }
 
 /* TAB: complete when a name, '.', '->' or '::' is right before the cursor
  * and clangd is up; in every other case TAB does what it always did. */
@@ -1511,14 +1276,9 @@ static void lsp_tab(void)
 static void lsp_rename(void)
 {
         char nm[256];
-        SB ex;
         if (!ensure()) return;
         if (!ed_prompt("rename to: ", nm, sizeof nm) || !nm[0]) return;
-        memset(&ex, 0, sizeof ex);
-        sb_s(&ex, ",\"newName\":");
-        sb_q(&ex, nm);
-        simple("textDocument/rename", K_RENAME, ex.p);
-        free(ex.p);
+        simple("textDocument/rename", K_RENAME, 2, nm);
 }
 
 static void lsp_format(void)
@@ -1536,25 +1296,24 @@ static void lsp_autoformat_cmd(void)
 
 static void lsp_diagnostics(void)
 {
-        SB b;
+        EdSb *b = ed_sb_new();
         char rel[pmax], m[pmax + 400];
         int i, k, total = 0;
-        memset(&b, 0, sizeof b);
         for (i = 0; i < ndocs; i++) {
                 rel_path(docs[i].path, rel, sizeof rel);
                 for (k = 0; k < docs[i].ndiag; k++) {
                         Diag *g = &docs[i].diag[k];
                         snprintf(m, sizeof m, "%s:%d:%d: %s: %s\n", rel, g->y0 + 1, g->x0 + 1, sev_name(g->sev), g->msg);
-                        sb_s(&b, m);
+                        ed_sb_s(b, m);
                         total++;
                 }
         }
-        if (!total) { ed_msg("lsp: no diagnostics"); free(b.p); return; }
-        ed_buf_set("*diagnostics*", sb_str(&b));
+        if (!total) { ed_msg("lsp: no diagnostics"); ed_sb_free(b); return; }
+        ed_buf_set("*diagnostics*", ed_sb_str(b));
         ed_show("*diagnostics*");
         snprintf(m, sizeof m, "lsp: %d diagnostics (C-x o, then M-RET to visit)", total);
         ed_msg(m);
-        free(b.p);
+        ed_sb_free(b);
 }
 
 static void next_diag(int dir)
@@ -1589,21 +1348,21 @@ static void lsp_prev(void) { next_diag(-1); }
 
 static void lsp_start(void)
 {
-        if (spid) { ed_msg("lsp: already running"); return; }
+        if (srv) { ed_msg("lsp: already running"); return; }
         tried = 0;
         if (server_start()) ed_msg("lsp: starting clangd...");
 }
 
 static void lsp_stop(void)
 {
-        if (!spid) { ed_msg("lsp: not running"); return; }
+        if (!srv) { ed_msg("lsp: not running"); return; }
         server_gone("lsp: stopped");
         tried = 1;
 }
 
 static void lsp_restart(void)
 {
-        if (spid) server_gone("lsp: restarting");
+        if (srv) server_gone("lsp: restarting");
         tried = 0;
         if (server_start()) ed_msg("lsp: restarting clangd...");
 }
@@ -1622,7 +1381,7 @@ static void lsp_status(void)
         char m[200];
         int ci = cur_doc();
         snprintf(m, sizeof m, "lsp: %s, %d doc(s), %d diag(s), hints=%s/%d, autoformat=%s",
-                 ready ? "ready" : spid ? "starting" : "stopped",
+                 ready ? "ready" : srv ? "starting" : "stopped",
                  ndocs, ci >= 0 ? docs[ci].ndiag : 0, hints_on ? "on" : "off", nhints,
                  autoformat_enabled() ? "on" : "off");
         ed_msg(m);

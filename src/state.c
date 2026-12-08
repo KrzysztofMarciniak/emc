@@ -1,6 +1,8 @@
 /* state.c - global editor state. see core.h for what each one is. */
 #include "core.h"
 
+Float floats[MAXFLOAT];
+int cursor_row, cursor_col;
 int roff, coff, sr = 24, sc = 80;
 int prompting, curkey, prevkey, targc, safe_mode;
 char msg[512], curfile[512];

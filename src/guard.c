@@ -69,6 +69,21 @@ static void owner_disable(int o)
     proc_stop_owner(o);
 }
 
+/* every registration a script made: used when the whole configuration is reloaded */
+void owners_clear_all(void)
+{
+    int i, t;
+    for (i = 0, t = 0; i < nbinds; i++) if (binds[i].owner == 0) binds[t++] = binds[i];
+    nbinds = t;
+    for (i = 0, t = 0; i < nbb; i++) if (bbinds[i].owner == 0) bbinds[t++] = bbinds[i];
+    nbb = t;
+    for (i = 0, t = 0; i < ncmds; i++) if (cmds[i].owner == 0) cmds[t++] = cmds[i];
+    ncmds = t;
+    for (i = 0, t = 0; i < nidle; i++) if (idles[i].owner == 0) idles[t++] = idles[i];
+    nidle = t;
+    for (i = nwatch - 1; i >= 0; i--) if (watches[i].owner != 0) ed_unwatch(watches[i].fd);
+}
+
 /* ---- repair after a crash or an interrupted script ---- */
 
 static void repair(Buffer *b)

@@ -372,6 +372,81 @@ static void render_win(int w, int *crow, int *ccol)
     }
 }
 
+/* one buffer row with the pen: no spans, no virtual text (floats are plain) */
+static void pen_line(Pen *p, Row *r, int sp)
+{
+    int j = 0, l, cp;
+    while (j < r->n) {
+        l = u8_dec(r->s + j, r->s + r->n, &cp);
+        if (cp < 0) pen_byte(p, (unsigned char)r->s[j], sp);
+        else pen_char(p, cp, sp);
+        j += l;
+    }
+}
+
+static void draw_float(Float *f)
+{
+    int bi = buf_by_id(f->buf_id), x0 = f->x, y0 = f->y, h = f->h, w = f->w;
+    int bd = f->flags & 1, iy, ix, ih, iw, row, i, j, tl, hh, wrap;
+    Buffer *b;
+    Pen pen;
+    const char *t;
+
+    if (bi < 0) { f->used = 0; return; }            /* its buffer was killed */
+    b = bufs[bi];
+    if (w > sc) w = sc;
+    if (h > sr - 1) h = sr - 1;
+    if (w < 3 || h < (bd ? 3 : 1)) return;
+    if (x0 + w > sc) x0 = sc - w;
+    if (x0 < 0) x0 = 0;
+    if (y0 + h > sr - 1) y0 = sr - 1 - h;
+    if (y0 < 0) y0 = 0;
+    for (i = 0; i < h; i++)
+        for (j = 0; j < w; j++) put_cell(y0 + i, x0 + j, ' ', -5);
+    if (bd) {
+        for (j = 1; j < w - 1; j++) { put_cell(y0, x0 + j, 0x2500, -6); put_cell(y0 + h - 1, x0 + j, 0x2500, -6); }
+        for (i = 1; i < h - 1; i++) { put_cell(y0 + i, x0, 0x2502, -6); put_cell(y0 + i, x0 + w - 1, 0x2502, -6); }
+        put_cell(y0, x0, 0x250C, -6); put_cell(y0, x0 + w - 1, 0x2510, -6);
+        put_cell(y0 + h - 1, x0, 0x2514, -6); put_cell(y0 + h - 1, x0 + w - 1, 0x2518, -6);
+        if (f->title[0]) {                          /* " title " in the top border */
+            pen_init(&pen, y0, x0 + 2, w - 4);
+            pen_cell(&pen, ' ', 1, -7);
+            for (t = f->title; *t && pen.col < w - 5; ) {
+                int c;
+                t += u8_dec(t, t + strlen(t), &c);
+                pen_cell(&pen, c < 32 ? '?' : c, c < 0 ? 1 : u8_width(c), -7);
+            }
+            pen_cell(&pen, ' ', 1, -7);
+        }
+    }
+    iy = y0 + bd; ix = x0 + bd; ih = h - 2 * bd; iw = w - 2 * bd;
+    wrap = (f->flags & 4) && iw >= 2;
+    if (f->top >= b->nrows) f->top = b->nrows - 1;
+    if (f->top < 0) f->top = 0;
+    row = 0;
+    for (i = f->top; i < b->nrows && row < ih; i++) {
+        pen_init(&pen, iy + row, ix, iw);
+        pen.wrap = wrap; pen.maxrows = ih - row;
+        pen_line(&pen, &b->rows[i], -5);
+        if (wrap) {
+            tl = rx_of(&b->rows[i], b->rows[i].n, NULL, 0, iw);
+            hh = tl <= 0 ? 1 : (tl + iw - 1) / iw;
+        } else hh = 1;
+        row += hh;
+    }
+    if (bd && w > 4) {                              /* more text above / below */
+        if (f->top > 0) put_cell(y0, x0 + w - 3, 0x2191, -6);
+        if (i < b->nrows) put_cell(y0 + h - 1, x0 + w - 3, 0x2193, -6);
+    }
+}
+
+void floats_draw(void)
+{
+    int i;
+    for (i = 0; i < MAXFLOAT; i++)
+        if (floats[i].used) draw_float(&floats[i]);
+}
+
 static void draw_seps(Node *n)
 {
     int y;
@@ -418,6 +493,9 @@ void refresh(void)
             if (wins[i].used) render_win(i, &crow, &ccol);
         draw_seps(root);
     }
+    cursor_row = crow;                  /* floats are placed relative to the cursor */
+    cursor_col = ccol;
+    floats_draw();
 
     a->n = 0;
     bs(a, "\x1b[?25l");
@@ -432,6 +510,9 @@ void refresh(void)
                 bs(a, "\x1b[m");
                 if (sp == -2 || sp == -4) bs(a, "\x1b[7m");
                 else if (sp == -3) bs(a, "\x1b[7;2m");
+                else if (sp == -5) bs(a, "\x1b[48;5;236;38;5;252m");        /* floating window: body, border, title */
+                else if (sp == -6) bs(a, "\x1b[48;5;236;38;5;110m");
+                else if (sp == -7) bs(a, "\x1b[48;5;236;1;38;5;255m");
                 else if (sp <= -VIRTSP && -sp - VIRTSP < nvirts) {
                     bs(a, "\x1b["); bs(a, virts[-sp - VIRTSP].sgr); bs(a, "m");
                 }

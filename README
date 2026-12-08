@@ -85,7 +85,7 @@ KEYS
              '/'); RET on a line opens that entry, ../ goes up
     C-x b    switch buffer (RET = previous)     C-x k    kill buffer
     C-x C-b  list buffers                       C-x C-c  quit
-    M-x      run a named command (also: zoom-window, center-cursor, center-text, toggle-wrap, json-format) (RET alone lists them in *Commands*)
+    M-x      run a named command (also: zoom-window, center-cursor, center-text, toggle-wrap, json-format, restart-config, restart-config-safe) (RET alone lists them in *Commands*)
     TAB      in any prompt with completion (find file, buffers, M-x, load):
              extends to the common prefix, lists matches in the modeline
              prompt editing: C-u clear line, C-w delete word/path part, C-g cancel
@@ -177,6 +177,18 @@ SCRIPTS
 
     emc.h         the API declarations (installed next to the scripts)
 
+RELOADING THE CONFIGURATION
+    M-x restart-config        reload the default scripts and ~/.emc.c without leaving
+                              the editor (after editing a script or the config)
+    M-x restart-config-safe   defaults only, ~/.emc.c skipped: gets you a working
+                              editor when your own config is broken
+    both are transactions: all key bindings, commands and callbacks of the scripts
+    are dropped and the defaults loaded again; if the defaults fail (compile error,
+    crash, hang) the previous setup is put back and the message line says why.
+    children of the old scripts (language server, shell) are stopped and start
+    again when needed. buffers, text, windows and undo are never touched.
+    errors of ~/.emc.c are reported (*startup-log*) but do not undo the defaults.
+
 FAILSAFES
     saving      C-x C-s copies the text, a worker writes it atomically (temp file in
                 the same directory, fsync, rename, fsync of the directory), and the
@@ -241,6 +253,14 @@ API  (declared automatically in every script)
       int  ed_center_cursor_get(void)  void ed_center_cursor_set(int on)
       int  ed_center_text_get(void)    void ed_center_text_set(int width)  0 = off
       int  ed_wrap_get(void)           void ed_wrap_set(int on)   wrap long lines (current buffer)
+    floating windows  (a buffer's text in a box on top of the windows; never takes keys)
+      int  ed_float_open(buf, y, x, h, w, flags)     screen cells; h or w 0 = fit the text; returns an id
+      int  ed_float_at_cursor(buf, flags)            below the cursor, above if there is no room
+      void ed_float_close(id)  ed_float_close_all()  int ed_float_count()
+      void ed_float_scroll(id, lines)   ed_float_title(id, title)
+      flags: ED_FLOAT_BORDER, ED_FLOAT_STICKY (stays until C-g; default: gone on the next key), ED_FLOAT_WRAP
+    configuration
+      int  ed_config_restart(int safe)   reload the default scripts (+ ~/.emc.c unless safe); 0 = rolled back
       int  ed_select_mode_get(buf)     void ed_select_mode_set(buf, int on)
                                        menu-like buffer: whole cursor line is highlighted
     UTF-8  (text is stored as raw bytes and never converted: a file with invalid

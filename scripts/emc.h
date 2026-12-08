@@ -249,7 +249,7 @@ typedef struct EdProcOpts {
     int stdin_pipe;                     /* 1: ed_proc_write feeds its stdin */
     int merge_stderr;                   /* 1: stderr goes to on_data too (else it is dropped) */
     const char *cwd;                    /* NULL: the editor's */
-    long max_output;                    /* bytes; 0 = 8 MB. more: the process is killed */
+    long max_output;                    /* bytes; 0 = 8 MB, -1 = no limit. more: the process is killed */
     int timeout_ms;                     /* 0 = none. SIGTERM, then SIGKILL after 1 s */
     void (*on_data)(EdProc *p, const char *buf, int n);
     void (*on_exit)(EdProc *p, int status);     /* status as waitpid; 127 << 8 = could not run */
@@ -289,5 +289,34 @@ const char *ed_state_dir(void);                         /* recovery files; "" if
 int ed_safe(void);                                      /* 1 in safe mode: load only what is essential */
 
 const char *ed_msg_text(void);                          /* what the message line shows now ("" if nothing) */
+
+/* ---------- floating windows ----------
+ * a box with a buffer's text on top of the normal windows (hover info,
+ * completion lists, previews). it never takes keys and the cursor stays in
+ * the window you were in. without ED_FLOAT_STICKY it closes on the next key;
+ * sticky ones close with C-g, ed_float_close, or when their buffer is killed.
+ * y, x, h, w are screen cells including the border; h or w 0 = fit the text.
+ * returns an id (> 0), 0 if there is no such buffer or no free slot.
+ *
+ *   ed_buf_set("*hover*", text);
+ *   ed_float_at_cursor("*hover*", ED_FLOAT_BORDER);
+ */
+enum { ED_FLOAT_BORDER = 1, ED_FLOAT_STICKY = 2, ED_FLOAT_WRAP = 4 };
+int ed_float_open(const char *buf, int y, int x, int h, int w, int flags);
+int ed_float_at_cursor(const char *buf, int flags);     /* below the cursor, above if there is no room */
+void ed_float_close(int id);
+void ed_float_close_all(void);
+int ed_float_count(void);
+void ed_float_scroll(int id, int lines);                /* lines may be negative */
+void ed_float_title(int id, const char *title);         /* shown in the top border */
+
+/* ---------- configuration ----------
+ * reload the default scripts (and ~/.emc.c unless safe) while emc runs.
+ * every script registration is dropped first, children of the old scripts are
+ * stopped, highlights and virtual text are cleared. if the defaults fail to
+ * load (compile error, crash) the previous setup is put back untouched.
+ * safe = 1: defaults only, ~/.emc.c is skipped (a broken config can not hurt).
+ * returns 1 when the new configuration is active, 0 when it was rolled back. */
+int ed_config_restart(int safe);
 
 #endif

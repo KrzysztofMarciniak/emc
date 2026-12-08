@@ -62,7 +62,6 @@ static void start_marker(int create)
  * plain emc connects to a running daemon if there is one, else runs alone */
 int main(int argc, char **argv)
 {
-    char p[512], *s, *h;
     int k, i, sel, mode = 0, nf = 0, fd;
     char **files = (char **)xrealloc(NULL, sizeof(char *) * (size_t)(argc + 1));
 
@@ -101,16 +100,12 @@ int main(int argc, char **argv)
         if (!daemon_start()) return 1;
     } else raw_on();
     ed_load("entrypoint.c");
-    h = getenv("HOME");
-    if (h && !safe_mode) {
-        snprintf(p, sizeof p, "%s/.emc.c", h);
-        s = read_all(p);
-        if (s) { run_src(s, "init", p); free(s); }
-    }
+    if (!safe_mode) config_load_user();
     start_marker(0);                    /* scripts loaded, the editor is up */
     for (;;) {
         refresh();
         k = read_key();
+        floats_on_key(k);
         msg[0] = 0;
         for (i = 0; i < nprefixes; i++) {
             if (prefixes[i].key == k) {

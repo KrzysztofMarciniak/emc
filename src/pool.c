@@ -105,7 +105,7 @@ int pool_submit(void (*work)(void *), void *arg, void (*done)(void *),
         fcntl(pfd[1], F_SETFL, O_NONBLOCK);
         fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
         fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-        ed_watch(pfd[0], reap);
+        watch_add_core(pfd[0], reap);
     }
     j = (Job *)xrealloc(NULL, sizeof *j);
     j->work = work; j->done = done; j->done2 = done2; j->arg = arg; j->buf_id = buf_id; j->owner = cur_owner; j->next = NULL;

@@ -11,9 +11,12 @@
 
 static const char *hdr = "#include \"emc.h\"\n#line 1\n";
 
+int load_errors;
+
 static void errf(void *o, const char *m)
 {
     (void)o;
+    load_errors++;
     snprintf(msg, sizeof msg, "%s: %s", curfile, m);
     if (nbufs > 0) {                    /* every load error is kept, the message line only shows the last */
         ed_buf_append("*startup-log*", msg);
@@ -55,7 +58,7 @@ int run_src(const char *src, const char *entry, const char *file)
     }
     free(full);
     f = (void (*)(void))tcc_get_symbol(s, entry);
-    if (f) guard_v(owner_register(file), f);
+    if (f && guard_v(owner_register(file), f) != 0) { load_errors++; return 0; }   /* init crashed or hung */
     return 1;
 }
 

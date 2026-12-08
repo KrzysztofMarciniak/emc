@@ -1,20 +1,19 @@
 /* shell.c - M-x shell (a shell in the *shell* buffer), M-! (run one command).
  * the shell is a plain pipe, not a terminal: no curses programs, but cd,
  * pipes, builds and git work. RET runs the last line, TAB completes files,
- * C-c C-c interrupts. set EMC_SHELL to use another shell (default $SHELL). */
+ * C-c C-c interrupts. set EMC_SHELL to use another shell (default $SHELL).
+ * both run as ed_proc children: the core reads their output and reaps them,
+ * M-! no longer blocks the editor while the command runs. */
 #include "emc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <signal.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 
 #define SHBUF "*shell*"
 
-static int spid, rfd = -1, wfd = -1;
+static EdProc *sh;                      /* the shell, NULL when not running */
+static int sh_gen;                      /* bumps on every start and kill: output of an old shell is ignored */
 
 static void clean(char *s, int *n)
 {
@@ -35,71 +34,57 @@ static void clean(char *s, int *n)
     *n = o;
 }
 
-static void shell_gone(const char *why)
+static void sh_data(EdProc *p, const char *b, int n)
 {
-    if (rfd >= 0) { ed_unwatch(rfd); close(rfd); }
-    if (wfd >= 0) close(wfd);
-    rfd = wfd = -1;
-    if (spid > 0) { waitpid(spid, NULL, WNOHANG); spid = 0; }
-    ed_buf_append(SHBUF, why);
+    char t[4097];
+    if ((int)(long)ed_proc_user(p) != sh_gen) return;
+    if (n > 4096) n = 4096;
+    memcpy(t, b, (size_t)n);
+    t[n] = 0;
+    clean(t, &n);
+    if (n) ed_buf_append(SHBUF, t);
 }
 
-static void shell_out(int fd)
+static void sh_exit(EdProc *p, int status)
 {
-    char b[4097];
-    int n, got = 0;
-    for (;;) {
-        n = (int)read(fd, b, 4096);
-        if (n > 0) { b[n] = 0; clean(b, &n); if (n) ed_buf_append(SHBUF, b); got = 1; continue; }
-        if (n == 0) { shell_gone("\n[shell exited]\n"); return; }
-        break;                      /* EAGAIN */
-    }
-    (void)got;
+    (void)status;
+    if ((int)(long)ed_proc_user(p) != sh_gen) return;   /* it was killed on purpose: already reported */
+    sh = NULL;
+    ed_buf_append(SHBUF, "\n[shell exited]\n");
 }
 
 static int shell_start(void)
 {
-    int in[2], out[2];
-    char cmd[256], *argv[16];
-    const char *sh;
-    int n = 0;
-    char *t;
+    const char *argv[20], *shn;
+    char cmd[256], *t;
+    EdProcOpts o;
+    int n = 3;
 
-    if (spid > 0) return 1;
-    sh = getenv("EMC_SHELL");
-    if (!sh || !sh[0]) sh = getenv("SHELL");
-    if (!sh || !sh[0]) sh = "/bin/sh";
-    snprintf(cmd, sizeof cmd, "%s", sh);
-    for (t = strtok(cmd, " "); t && n < 15; t = strtok(NULL, " ")) argv[n++] = t;
+    if (sh) return 1;
+    shn = getenv("EMC_SHELL");
+    if (!shn || !shn[0]) shn = getenv("SHELL");
+    if (!shn || !shn[0]) shn = "/bin/sh";
+    snprintf(cmd, sizeof cmd, "%s", shn);
+    argv[0] = "env";                    /* a pipe is not a terminal: say so, and no pager */
+    argv[1] = "TERM=dumb";
+    argv[2] = "PAGER=cat";
+    for (t = strtok(cmd, " "); t && n < 19; t = strtok(NULL, " ")) argv[n++] = t;
     argv[n] = NULL;
-    if (pipe(in) < 0 || pipe(out) < 0) { ed_msg("shell: pipe failed"); return 0; }
-    spid = fork();
-    if (spid < 0) { spid = 0; ed_msg("shell: fork failed"); return 0; }
-    if (spid == 0) {
-        setpgid(0, 0);
-        dup2(in[0], 0);
-        dup2(out[1], 1);
-        dup2(out[1], 2);
-        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
-        setenv("TERM", "dumb", 1);
-        setenv("PAGER", "cat", 1);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(in[0]);
-    close(out[1]);
-    rfd = out[0];
-    wfd = in[1];
-    fcntl(rfd, F_SETFL, O_NONBLOCK);
-    fcntl(rfd, F_SETFD, FD_CLOEXEC);
-    fcntl(wfd, F_SETFD, FD_CLOEXEC);
-    ed_watch(rfd, shell_out);
+    memset(&o, 0, sizeof o);
+    o.stdin_pipe = 1;
+    o.merge_stderr = 1;
+    o.max_output = -1;                  /* a shell session has no end */
+    o.on_data = sh_data;
+    o.on_exit = sh_exit;
+    o.user = (void *)(long)++sh_gen;
+    sh = ed_proc_start(argv, &o);
+    if (!sh) { ed_msg("shell: cannot start"); return 0; }
     return 1;
 }
 
 static void shell_cmd(void)
 {
-    int fresh = (spid <= 0);
+    int fresh = !sh;
     ed_buf_switch(SHBUF);
     if (!shell_start()) return;
     if (fresh) ed_buf_append(SHBUF, "$ ");
@@ -112,7 +97,7 @@ static void shell_ret(void)
     const char *l;
     int last = ed_lines() - 1;
 
-    if (spid <= 0) { ed_msg("shell not running (M-x shell)"); return; }
+    if (!sh) { ed_msg("shell not running (M-x shell)"); return; }
     l = ed_line(last);
     if (!strncmp(l, "$ ", 2)) l += 2;
     snprintf(line, sizeof line, "%s", l);
@@ -120,12 +105,12 @@ static void shell_ret(void)
     ed_insert("\n");
     /* the printf makes the shell print the next prompt when the line is done */
     snprintf(send, sizeof send, "%s\nprintf '$ '\n", line);
-    if (write(wfd, send, strlen(send)) < 0) shell_gone("\n[shell died]\n");
+    if (!ed_proc_write(sh, send, (int)strlen(send))) ed_buf_append(SHBUF, "\n[shell died]\n");
 }
 
 static void interrupt(void)
 {
-    if (spid > 0) { kill(-spid, SIGINT); ed_msg("interrupt sent"); }
+    if (sh) { kill(-ed_proc_pid(sh), SIGINT); ed_msg("interrupt sent"); }   /* its process group */
 }
 
 /* --- TAB: complete the last word of the line as a file name --- */
@@ -178,31 +163,33 @@ static void shell_tab(void)
 }
 
 /* --- M-! : run one command, show output --- */
-static void shell_command(void)
-{
-    char c[512], full[600], line[512];
-    FILE *p;
-    char *out = NULL;
-    size_t n = 0, cap = 0;
-    int nl = 0, i;
+typedef struct { EdSb *out; } Cmd;
 
-    if (!ed_prompt_c("shell command: ", c, sizeof c, ed_gen_files) || !c[0]) return;
-    snprintf(full, sizeof full, "%s 2>&1", c);
-    p = popen(full, "r");
-    if (!p) { ed_msg("cannot run"); return; }
-    while (fgets(line, sizeof line, p)) {
-        size_t k = strlen(line);
-        if (n + k + 1 > cap) { cap = (n + k + 1) * 2; out = realloc(out, cap); }
-        memcpy(out + n, line, k);
-        n += k;
-        if (n > (1u << 20)) break;
+static void cmd_data(EdProc *p, const char *b, int n)
+{
+    ed_sb_put(((Cmd *)ed_proc_user(p))->out, b, n);
+}
+
+static void cmd_exit(EdProc *p, int status)
+{
+    Cmd *c = (Cmd *)ed_proc_user(p);
+    char *out = strdup(ed_sb_str(c->out));
+    int n = ed_sb_len(c->out), nl = 0, i;
+
+    (void)status;
+    ed_sb_free(c->out);
+    free(c);
+    if (!n) { ed_msg("(no output)"); free(out); return; }
+    if (n >= (1 << 20)) {               /* the core stopped the command at the output cap */
+        ed_buf_set("*shell command*", out);
+        ed_buf_append("*shell command*", "\n[output cut at 1 MB]\n");
+        ed_show("*shell command*");
+        free(out);
+        return;
     }
-    pclose(p);
-    if (!out) { ed_msg("(no output)"); return; }
-    out[n] = 0;
-    for (i = 0; i < (int)n; i++) if (out[i] == '\n') nl++;
+    for (i = 0; i < n; i++) if (out[i] == '\n') nl++;
     if (nl <= 1 && n < 200) {
-        if (n && out[n - 1] == '\n') out[n - 1] = 0;
+        if (out[n - 1] == '\n') out[n - 1] = 0;
         ed_msg(out);
     } else {
         ed_buf_set("*shell command*", out);
@@ -211,10 +198,39 @@ static void shell_command(void)
     free(out);
 }
 
+static void shell_command(void)
+{
+    char c[512];
+    const char *argv[4];
+    EdProcOpts o;
+    Cmd *run;
+
+    if (!ed_prompt_c("shell command: ", c, sizeof c, ed_gen_files) || !c[0]) return;
+    run = (Cmd *)malloc(sizeof *run);
+    run->out = ed_sb_new();
+    argv[0] = "sh"; argv[1] = "-c"; argv[2] = c; argv[3] = NULL;
+    memset(&o, 0, sizeof o);
+    o.merge_stderr = 1;                 /* what "2>&1" did; stdin is /dev/null now */
+    o.max_output = 1L << 20;
+    o.on_data = cmd_data;
+    o.on_exit = cmd_exit;
+    o.user = run;
+    if (!ed_proc_start(argv, &o)) {
+        ed_sb_free(run->out);
+        free(run);
+        ed_msg("cannot run");
+        return;
+    }
+    ed_msg("running...");
+}
+
 static void shell_stop(void)
 {
-    if (spid > 0) { kill(-spid, SIGTERM); kill(spid, SIGTERM); }
-    shell_gone("\n[shell killed]\n");
+    if (!sh) return;
+    sh_gen++;                           /* its output and exit are not wanted any more */
+    ed_proc_stop(sh);
+    sh = NULL;
+    ed_buf_append(SHBUF, "\n[shell killed]\n");
 }
 
 void init(void)

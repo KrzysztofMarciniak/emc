@@ -16,11 +16,20 @@ struct EdProc {
     Buf wq;
     int wpos;
     EdProcOpts o;
-    int owner;
+    int owner, epoch;
     EdProc *next;
 };
 
 static EdProc *procs;
+static int exit_hook, epoch_now;
+
+/* the editor ends: its children (own process groups) go with it */
+static void kill_children(void)
+{
+    EdProc *p;
+    for (p = procs; p; p = p->next)
+        if (!p->reaped && p->pid > 0) kill(-p->pid, SIGTERM);
+}
 
 #define now_ms mono_ms
 
@@ -60,7 +69,7 @@ static void proc_read(int fd)
     for (p = procs; p; p = p->next)
         if (p->rfd == fd) break;
     if (!p) { ed_unwatch(fd); return; }
-    cap = p->o.max_output > 0 ? p->o.max_output : DEF_OUTPUT;
+    cap = p->o.max_output > 0 ? p->o.max_output : p->o.max_output < 0 ? 0x7fffffffffffffffL : DEF_OUTPUT;
     for (;;) {
         n = (int)read(fd, b, 4096);
         if (n > 0) {
@@ -182,6 +191,7 @@ EdProc *ed_proc_start(const char *const argv[], const EdProcOpts *o)
     if (o) p->o = *o;
     p->pid = pid;
     p->owner = cur_owner;
+    p->epoch = epoch_now;
     p->rfd = out[0];
     p->wfd = in[1];
     p->t_start = now_ms();
@@ -193,7 +203,8 @@ EdProc *ed_proc_start(const char *const argv[], const EdProcOpts *o)
     }
     p->next = procs;
     procs = p;
-    ed_watch(p->rfd, proc_read);
+    if (!exit_hook) { atexit(kill_children); exit_hook = 1; }
+    watch_add_core(p->rfd, proc_read);
     return p;
 }
 
@@ -233,4 +244,18 @@ void proc_stop_owner(int owner)
     EdProc *p;
     for (p = procs; p; p = p->next)
         if (p->owner == owner) begin_stop(p);
+}
+
+/* a new configuration starts a new epoch; once it is active, the children of
+ * the previous scripts (language server, shell, requests) are stopped */
+int proc_next_epoch(void)
+{
+    return ++epoch_now;
+}
+
+void proc_stop_before(int epoch)
+{
+    EdProc *p;
+    for (p = procs; p; p = p->next)
+        if (p->owner > 0 && p->epoch < epoch) begin_stop(p);
 }

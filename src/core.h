@@ -225,6 +225,25 @@ void recover_emergency(void);
 const char *recover_dir(void);
 long mono_ms(void);
 
+/* float.c / screen.c: floating windows. a Float shows a buffer in a box on top
+ * of the normal windows; it never takes keys and the cursor stays where it was. */
+#define MAXFLOAT 8
+typedef struct { int used, id, buf_id, y, x, h, w, flags, top; char title[48]; } Float;
+extern Float floats[MAXFLOAT];
+extern int cursor_row, cursor_col;              /* where the cursor was drawn last */
+void floats_draw(void);                         /* screen.c */
+void floats_on_key(int k);                      /* closes the ones that do not stay */
+int float_open(const char *buf, int y, int x, int h, int w, int flags);
+
+/* config.c: reload the scripts while the editor runs */
+extern int load_errors;                         /* script load errors / crashes counted by jit.c */
+int config_load_user(void);                     /* ~/.emc.c; 1 = loaded or absent */
+int config_restart(int safe);                   /* 1 = new config active, 0 = rolled back */
+void owners_clear_all(void);                    /* guard.c: drop every script registration */
+void proc_stop_before(int epoch);               /* proc.c: stop script children older than epoch */
+int proc_next_epoch(void);
+void watch_add_core(int fd, void (*fn)(int));   /* a watch owned by the core, not the running script */
+
 /* guard.c: all calls into script code. 0 = ran, -1 = crashed / hung / script disabled.
  * owner = the script that registered the callback (0 = the core). */
 extern int cur_owner;                           /* script whose code is running */
