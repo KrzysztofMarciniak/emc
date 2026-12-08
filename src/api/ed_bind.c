@@ -3,11 +3,8 @@
 void ed_bind(int key, void (*fn)(void))
 {
     int i;
-    for (i = 0; i < nbinds; i++)
-        if (binds[i].key == key) { binds[i].fn = fn; return; }
-    if (nbinds < (int)(sizeof binds / sizeof binds[0])) {
-        binds[nbinds].key = key;
-        binds[nbinds].fn = fn;
-        nbinds++;
-    }
+    VEC_FIND(i, nbinds, binds[i].key == key);
+    if (i == nbinds) VEC_ADD(binds, nbinds, capbinds)->key = key;
+    binds[i].fn = fn;
+    binds[i].owner = cur_owner;
 }

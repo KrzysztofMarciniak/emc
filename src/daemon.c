@@ -1,8 +1,13 @@
 /* daemon.c - emc --daemon: the editor keeps running without a terminal and
  * listens on a unix socket. plain `emc [files]` connects to it as a thin
  * client: its keys go to the daemon, the daemon's screen output comes back.
- * one client at a time; a new one takes over. C-x C-c only detaches. */
+ * any number of clients may be attached at once (MAXCLI); they all share the
+ * one session, like tmux: same windows, same cursor, keys from any of them.
+ * the screen is as large as the smallest client. C-x C-c detaches only the
+ * client that typed it, the daemon keeps running. */
 #include "core.h"
+#include <sys/wait.h>
+#include <signal.h>
 
 static char spath[108];
 
@@ -76,11 +81,68 @@ void daemon_exit(void)
     if (daemon_mode) unlink(sock_path());
 }
 
+/* a quit signal: the socket goes away, modified buffers are saved first */
 static void on_dsig(int s)
 {
-    (void)s;
+    recover_emergency();
     unlink(spath);
-    _exit(1);
+    _exit(128 + s);
+}
+
+/* ---------- supervisor ----------
+ * the daemon is two processes: a tiny supervisor that owns the socket, and
+ * the editor as its child. if the editor dies from a signal (a crash) it is
+ * started again at once; clients that connect meanwhile wait in the socket
+ * backlog; the crashed editor dumped its modified buffers to the recovery
+ * directory and the new one offers them (scripts/recover.c). after 3 crashes
+ * within a minute the supervisor gives up. a normal quit or SIGTERM ends both. */
+static volatile pid_t sup_child;
+static volatile sig_atomic_t sup_stop;
+
+static void sup_term(int s)
+{
+    (void)s;
+    sup_stop = 1;
+    if (sup_child > 0) kill(sup_child, SIGTERM);
+}
+
+/* returns 1 in the editor process; the supervisor never returns */
+static int supervise(const char *sockpath)
+{
+    long starts[3] = { 0, 0, 0 }, t;
+    int n = 0, st, r, sig;
+    pid_t k;
+
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGTERM, sup_term);
+    signal(SIGINT, sup_term);
+    for (;;) {
+        k = fork();
+        if (k < 0) { sleep(1); continue; }
+        if (k == 0) {
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            return 1;
+        }
+        sup_child = k;
+        while ((r = (int)waitpid(k, &st, 0)) < 0 && errno == EINTR)
+            ;
+        sup_child = 0;
+        if (sup_stop || r < 0 || WIFEXITED(st)) break;          /* asked to stop, or a normal quit */
+        sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+        if (sig == SIGTERM || sig == SIGINT || sig == SIGKILL || sig == SIGHUP) break;
+        t = mono_ms();
+        starts[n++ % 3] = t;
+        if (n >= 3 && t - starts[n % 3] < 60000) {
+            fprintf(stderr, "emc: editor crashed 3 times within a minute (signal %d), giving up\n", sig);
+            break;
+        }
+        fprintf(stderr, "emc: editor died (signal %d), restarting; unsaved text is in the recovery directory\n", sig);
+        fflush(stderr);
+    }
+    unlink(sockpath);
+    _exit(0);
+    return 0;
 }
 
 /* bind the socket, fork into the background. returns 1 in the daemon
@@ -120,21 +182,89 @@ int daemon_start(void)
     close(0);
     open("/dev/null", O_RDONLY);
     if (lg >= 0) { dup2(lg, 1); dup2(lg, 2); if (lg > 2) close(lg); }
+    supervise(a.sun_path);              /* returns only in the editor process */
     listen_fd = fd;
     daemon_mode = 1;
     tin = tout = -1;
+    crash_handlers();
     signal(SIGHUP, SIG_IGN);
     signal(SIGTERM, on_dsig);
     signal(SIGINT, on_dsig);
-    signal(SIGSEGV, on_dsig);
     atexit(daemon_exit);
     return 1;
 }
 
+/* the screen is as big as the smallest attached client */
+static void recalc_size(void)
+{
+    int i, r = 0, c = 0;
+    for (i = 0; i < nclients; i++) {
+        if (clients[i].rows < 4 || clients[i].cols < 1) continue;
+        if (!r || clients[i].rows < r) r = clients[i].rows;
+        if (!c || clients[i].cols < c) c = clients[i].cols;
+    }
+    if (r) { sr = r; sc = c; }
+    clear_all = 1;                      /* bigger clients still show the old area */
+    need_redraw = 1;
+}
+
+void detach_fd(int fd)
+{
+    int i;
+    for (i = 0; i < nclients; i++)
+        if (clients[i].fd == fd) {
+            close(fd);
+            memmove(&clients[i], &clients[i + 1], sizeof(Client) * (size_t)(nclients - i - 1));
+            nclients--;
+            break;
+        }
+    if (tin == fd) tin = nclients ? clients[nclients - 1].fd : -1;
+    recalc_size();
+}
+
+/* detach the client the last key came from */
 void detach_client(void)
 {
-    if (client_fd >= 0) close(client_fd);
-    client_fd = tin = tout = -1;
+    if (tin >= 0) detach_fd(tin);
+}
+
+void client_resize(int fd, int nrw, int ncl)
+{
+    int i;
+    for (i = 0; i < nclients; i++)
+        if (clients[i].fd == fd) { clients[i].rows = nrw; clients[i].cols = ncl; }
+    recalc_size();
+}
+
+/* write to one client; a client that does not read for a second is dropped
+ * so it cannot freeze the editor for the others. returns 0, -1 = dropped */
+static int wr_client(int fd, const char *b, int n)
+{
+    struct pollfd p;
+    int r;
+    while (n > 0) {
+        r = (int)write(fd, b, (size_t)n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN) return -1;
+            p.fd = fd; p.events = POLLOUT; p.revents = 0;
+            if (poll(&p, 1, 1000) <= 0) return -1;
+            continue;
+        }
+        b += r;
+        n -= r;
+    }
+    return 0;
+}
+
+int bcast(const char *b, int n)
+{
+    int i, lost = 0, fd;
+    for (i = nclients - 1; i >= 0; i--) {
+        fd = clients[i].fd;
+        if (wr_client(fd, b, n) < 0) { detach_fd(fd); lost++; }
+    }
+    return lost;
 }
 
 static int rd_n(int fd, char *b, int n)
@@ -152,13 +282,13 @@ static int rd_n(int fd, char *b, int n)
     return 1;
 }
 
-/* handshake: 4-byte length, then NUL-separated: rows cols cwd file... */
+/* handshake: 4-byte length, then NUL-separated: nrw ncl cwd file... */
 void srv_accept(void)
 {
     unsigned char lb[4];
     char *p, *q, *end;
     long len;
-    int fd, rows, cols;
+    int fd, nrw, ncl;
 
     fd = accept(listen_fd, NULL, NULL);
     if (fd < 0) return;
@@ -170,14 +300,24 @@ void srv_accept(void)
     if (!rd_n(fd, p, (int)len)) { free(p); close(fd); return; }
     p[len] = 0;
     end = p + len;
-    rows = atoi(p);
+    nrw = atoi(p);
     q = p + strlen(p) + 1;
-    cols = q < end ? atoi(q) : 0;
+    ncl = q < end ? atoi(q) : 0;
     q += q < end ? strlen(q) + 1 : 0;
     q += q < end ? strlen(q) + 1 : 0;           /* cwd: paths are absolute already */
-    detach_client();                            /* new client takes over */
-    client_fd = tin = tout = fd;
-    if (rows > 3 && cols > 0) { sr = rows; sc = cols; }
+    if (nclients >= MAXCLI) {                   /* full: tell it, do not drop another */
+        wr_all(fd, "emc: too many clients\r\n", 23);
+        close(fd);
+        free(p);
+        return;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    clients[nclients].fd = fd;
+    clients[nclients].rows = nrw;
+    clients[nclients].cols = ncl;
+    nclients++;
+    tin = fd;
+    recalc_size();
     if (prompting) setmsg("(finish the prompt first)");
     else {
         for (; q < end; q += strlen(q) + 1)

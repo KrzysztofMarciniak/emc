@@ -1,26 +1,34 @@
-/* bufs.c - buffer table. rows/cx/cy/... are the working state of the
- * current buffer; switching saves them into bufs[cur] and loads the target. */
+/* bufs.c - buffer table. CB is the current buffer. */
 #include "core.h"
 
+/* the text, cursor, modified flag and file name live in the Buffer itself;
+ * only the window's scroll position moves with a switch */
 void buf_save(void)
 {
-    Buffer *b;
     if (curbuf < 0) return;
-    b = bufs[curbuf];
-    b->rows = rows; b->nrows = nrows; b->cx = cx; b->cy = cy;
-    b->roff = roff; b->coff = coff; b->dirty = dirty;
-    b->modcount = modcount;
-    strcpy(b->fname, fname);
+    CB->roff = roff;
+    CB->coff = coff;
 }
 
 void buf_load(int i)
 {
-    Buffer *b = bufs[i];
-    rows = b->rows; nrows = b->nrows; cx = b->cx; cy = b->cy;
-    roff = b->roff; coff = b->coff; dirty = b->dirty;
-    modcount = b->modcount;
-    strcpy(fname, b->fname);
     curbuf = i;
+    roff = CB->roff;
+    coff = CB->coff;
+}
+
+/* run on buffer i without switching windows or touching the scroll position:
+ *   int old = buf_push(i);  ...edit...  buf_pop(old); */
+int buf_push(int i)
+{
+    int old = curbuf;
+    curbuf = i;
+    return old;
+}
+
+void buf_pop(int old)
+{
+    curbuf = old;
 }
 
 int buf_find(const char *name)
@@ -28,6 +36,16 @@ int buf_find(const char *name)
     int i;
     for (i = 0; i < nbufs; i++)
         if (!strncmp(bufs[i]->name, name, sizeof bufs[i]->name - 1)) return i;
+    return -1;
+}
+
+static int last_buf_id;
+
+int buf_by_id(int id)
+{
+    int i;
+    for (i = 0; i < nbufs; i++)
+        if (bufs[i]->id == id) return i;
     return -1;
 }
 
@@ -44,6 +62,7 @@ int buf_new(const char *name)
     b->rows[0].s = sdup("", 0);
     b->rows[0].n = 0;
     b->nrows = 1;
+    b->id = ++last_buf_id;
     bufs[nbufs] = b;
     return nbufs++;
 }

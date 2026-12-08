@@ -3,7 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 
-static void del(void) { ed_delete(1); }
+static void del(void) { ed_delete_chars(1); }
 static void nl(void)
 {
     const char *f = ed_file(), *l = ed_line(ed_y());
@@ -21,10 +21,10 @@ static void tab(void) { ed_insert("\t"); }
 static void backspace(void)
 {
     int x = ed_x(), y = ed_y();
-    if (x > 0) ed_goto(y, x - 1);
+    if (x > 0) ed_goto(y, ed_char_prev(y, x));
     else if (y > 0) ed_goto(y - 1, (int)strlen(ed_line(y - 1)));
     else return;
-    ed_delete(1);
+    ed_delete_chars(1);
 }
 
 void init(void)

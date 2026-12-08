@@ -1,6 +1,13 @@
 /* misc.c - small helpers: errors, memory, growable buffers, messages. */
 #include "core.h"
 
+long mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 void raw_off(void)
 {
     if (raw_flag) {
@@ -10,8 +17,10 @@ void raw_off(void)
     }
 }
 
+/* fatal error: modified buffers are written to the recovery directory first */
 void die(const char *m)
 {
+    recover_emergency();
     raw_off();
     fprintf(stderr, "emc: %s\n", m);
     exit(1);
@@ -53,25 +62,39 @@ void setmsg(const char *s)
     need_redraw = 1;
 }
 
+/* append the whole file to out as bytes, dropping '\r' when drop_cr. 0 if it cannot be opened */
+int read_file(const char *path, Buf *out, int drop_cr)
+{
+    FILE *fp = fopen(path, "rb");
+    char tmp[8192];
+    size_t n, i;
+    if (!fp) return 0;
+    while ((n = fread(tmp, 1, sizeof tmp, fp)) > 0) {
+        if (!drop_cr) { bput(out, tmp, (int)n); continue; }
+        for (i = 0; i < n; i++)
+            if (tmp[i] != '\r') bc(out, tmp[i]);
+    }
+    fclose(fp);
+    return 1;
+}
+
+/* the file as a NUL terminated string (malloc'd), NULL if it cannot be opened */
 char *read_all(const char *path)
 {
-    FILE *fp = fopen(path, "r");
     Buf b;
-    int c;
-    if (!fp) return NULL;
     b.b = NULL; b.n = 0; b.cap = 0;
-    while ((c = fgetc(fp)) != EOF) bc(&b, c);
+    if (!read_file(path, &b, 0)) return NULL;
     bc(&b, 0);
-    fclose(fp);
     return b.b;
 }
 
 void clamp_pos(int *y, int *x)
 {
     if (*y < 0) { *y = 0; *x = 0; }
-    if (*y >= nrows) { *y = nrows - 1; *x = rows[*y].n; }
+    if (*y >= CB->nrows) { *y = CB->nrows - 1; *x = CB->rows[*y].n; }
     if (*x < 0) *x = 0;
-    if (*x > rows[*y].n) *x = rows[*y].n;
+    if (*x > CB->rows[*y].n) *x = CB->rows[*y].n;
+    *x = u8_snap(CB->rows[*y].s, CB->rows[*y].n, *x);
 }
 
 void order_pos(int *y0, int *x0, int *y1, int *x1)
@@ -83,4 +106,13 @@ void order_pos(int *y0, int *x0, int *y1, int *x1)
         t = *y0; *y0 = *y1; *y1 = t;
         t = *x0; *x0 = *x1; *x1 = t;
     }
+}
+
+/* make room for need elements of size bytes; the capacity doubles */
+void *vec_grow(void *p, int *cap, int need, size_t size)
+{
+    int c = *cap ? *cap : 16;
+    while (c < need) c *= 2;
+    *cap = c;
+    return xrealloc(p, size * (size_t)c);
 }

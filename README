@@ -37,8 +37,12 @@ RUN
                     /tmp/emc-UID/sock); log next to it as <socket>.log
 
     with a daemon, emc is a thin client: keys go to the daemon, the screen
-    comes back. one client at a time, a new one takes over the session.
-    C-x C-c and C-\\ only detach; M-x kill-daemon stops it.
+    comes back. any number of clients (up to 16) can attach at the same time
+    and share the one session, like tmux: same windows, same cursor, keys
+    from any of them. the screen is as large as the smallest client. a
+    client that stops reading is dropped after a second so it cannot freeze
+    the others. C-x C-c and C-\\ detach only the client that typed them;
+    M-x kill-daemon stops the daemon.
 
     env EMC_DIR   script dir override (default: compiled in)
     env EMC_TCC   dir containing libtcc1.a ("libtcc1.a not found");
@@ -69,12 +73,19 @@ KEYS
     C-x c    center-cursor (toggle): cursor line stays in the middle
     C-x t    center-text (toggle, current buffer only): text is 80 columns wide
              with blank margins on both sides (M-x center-text-width asks for another width)
+    C-x w    wrap (toggle, current buffer only): long lines continue on the next
+             screen row instead of scrolling sideways; the text is unchanged
+    C-x h    mark whole buffer (cursor to the start, mark at the end: C-w / M-w take all)
+    C-x =    what-cursor-position: character, code point, bytes, width, line, column
+             (shown automatically when you pause in a markdown / text file:
+             .md .markdown .txt .text .rst .org .tex .adoc .log, README-style
+             files; only when the message line is empty; M-x auto-cursor-info toggles)
     C-x C-f  open file (one buffer per file)    C-x C-s  save
              a directory opens a buffer with its filenames (dirs end in
              '/'); RET on a line opens that entry, ../ goes up
     C-x b    switch buffer (RET = previous)     C-x k    kill buffer
     C-x C-b  list buffers                       C-x C-c  quit
-    M-x      run a named command (also: zoom-window, center-cursor, center-text) (RET alone lists them in *Commands*)
+    M-x      run a named command (also: zoom-window, center-cursor, center-text, toggle-wrap, json-format) (RET alone lists them in *Commands*)
     TAB      in any prompt with completion (find file, buffers, M-x, load):
              extends to the common prefix, lists matches in the modeline
              prompt editing: C-u clear line, C-w delete word/path part, C-g cancel
@@ -129,11 +140,11 @@ ADD A COMMAND ON THE FLY
          void init(void)
          {
              ed_defun("say-hello", say_hello);   /* M-x say-hello    */
-             ed_bind(CX('h'), say_hello);        /* optional: C-x h  */
+             ed_bind(CX('y'), say_hello);        /* optional: C-x y  */
          }
 
     2. in emc:  C-x C-l  test.c  RET     (compiles + runs init())
-    3. call it: M-x  say-hello  RET      (or C-x h)
+    3. call it: M-x  say-hello  RET      (or C-x y)
 
     edit test.c, C-x C-l it again: the name/binding is replaced.
     one-liners without a file: M-: ed_msg("hi")
@@ -159,17 +170,55 @@ SCRIPTS
     file.c        open/save/quit, opens argv[1]
     eval.c        M-x, M-:, C-x C-e, C-x C-l
     home.c        *homepage* menu (M-x homepage) and *scratch* contents
-    view.c        zoom (C-x z), center-cursor (C-x c), center-text (C-x t)
+    view.c        zoom (C-x z), center-cursor (C-x c), center-text (C-x t), wrap (C-x w)
+    info.c        what-cursor-position (C-x =), json-format (M-x)
     llm.c         OpenRouter chat + inline completion (see LLM)
     ft.c          ft-mode: tree of plain files as an outline (see FT)
 
     emc.h         the API declarations (installed next to the scripts)
 
+FAILSAFES
+    saving      C-x C-s copies the text, a worker writes it atomically (temp file in
+                the same directory, fsync, rename, fsync of the directory), and the
+                buffer is marked clean only if nothing was typed meanwhile. the
+                file keeps its permissions, symlinks are followed. if the file
+                changed on disk since it was read or saved you are asked first.
+    autosave    a modified buffer is written to ~/.local/state/emc/recover (or
+                $XDG_STATE_HOME/emc/recover) 5 s after the last change, 30 s at
+                most while typing goes on, by a worker thread. the file is removed
+                when the buffer is saved or killed.
+    crash dump  on SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT/SIGTERM/SIGHUP (and out of
+                memory) every modified buffer is written with plain write() calls,
+                the terminal is restored, then the editor dies. M-x recover-files
+                (offered at the next start) opens them as "<name>~recovered".
+    scripts     every call into a script goes through a guard. a script that
+                crashes or hangs for 5 s without returning to the event loop is
+                interrupted, buffers are repaired, the editor goes on. 3 failures
+                disable that script (its keys, commands, callbacks, child
+                processes) until it is loaded again. a script that corrupts the
+                heap can still kill the process; the crash dump covers that.
+    safe mode   emc --safe, EMC_SAFE=1, or automatically after a start that died
+                while loading scripts: only the core scripts are loaded and
+                ~/.emc.c is skipped. load errors are kept in *startup-log*.
+    daemon      emc --daemon runs a supervisor that owns the socket and the editor
+                as its child; if the editor crashes it is restarted (3 crashes in
+                a minute: it gives up), clients wait in the socket backlog.
+    limits      the child-process output cap (8 MB), ed_insert refuses over 256 MB,
+                JSON input 16 MB / depth 64, the worker queue holds 64 jobs.
+
+TESTS
+    make test STUB=1   native tests under ASan/UBSan: text core and UTF-8, the
+                       renderer (wide characters, wrap), JSON, paths, the scripts
+                       movement/edit/kill/info driven by key presses, many daemon
+                       clients over real sockets, child processes. no terminal.
+                       without STUB=1 it links the real libtcc.
+
 CORE SOURCES
     src/main.c    startup and the key loop
     src/core.h    internal types and state; includes scripts/emc.h
     src/*.c       internals: misc (helpers), term (tty, keys), text (row
-                  edits), bufs, window, screen, files, complete, jit, state
+                  edits), utf8, json, proc, daemon, bufs, window, screen, files,
+                  complete, jit, state
     src/api/      the script API, one ed_*() function per file
 
     a script is plain C and may #include libc headers. init() is called
@@ -180,9 +229,9 @@ API  (declared automatically in every script)
       int  ed_x(void), ed_y(void)          cursor column / line
       int  ed_lines(void), ed_rows(void)   line count / visible rows
       const char *ed_line(int y)           line text ("" if out of range)
-      void ed_goto(int y, int x)           move cursor (clamped)
+      void ed_goto(int y, int x)           move cursor (clamped; x is a byte offset)
       void ed_insert(const char *s)        insert; '\n' splits the line
-      void ed_delete(int n)                delete n chars forward
+      void ed_delete(int n)                delete n bytes forward, rounded up to a whole character
       void ed_clear(void)                  empty current buffer
       void ed_recenter(void)
     selection / view
@@ -191,8 +240,53 @@ API  (declared automatically in every script)
       int  ed_zoom_get(void)   void ed_zoom_set(int on)
       int  ed_center_cursor_get(void)  void ed_center_cursor_set(int on)
       int  ed_center_text_get(void)    void ed_center_text_set(int width)  0 = off
+      int  ed_wrap_get(void)           void ed_wrap_set(int on)   wrap long lines (current buffer)
       int  ed_select_mode_get(buf)     void ed_select_mode_set(buf, int on)
                                        menu-like buffer: whole cursor line is highlighted
+    UTF-8  (text is stored as raw bytes and never converted: a file with invalid
+            sequences is saved back byte for byte. x is a byte offset everywhere,
+            as the LSP's utf-8 positions are. the cursor never rests inside a
+            character: ed_goto moves to its start. an invalid byte is a character
+            of length 1 with code point -1, drawn as \xNN)
+      int  ed_char_len(y, x)    bytes of the character at x (0 at end of line)
+      int  ed_char_next(y, x)   int ed_char_prev(y, x)   byte offset of the next / previous character
+      int  ed_char_at(y, x)     code point (-1 invalid byte, 0 at end of line)
+      int  ed_col(y, x)         display column of byte x (tabs, wide characters)
+      int  ed_x_at_col(y, col)  byte offset of the character covering a column
+      void ed_delete_chars(int n)       delete n whole characters
+      int  ed_utf8_decode(const char *s, int *cp)   int ed_utf8_encode(int cp, char out[4])
+      int  ed_utf8_valid(const char *s, int n)      n < 0: up to the NUL
+      int  ed_cp_width(int cp)  cells on screen: 0 combining, 1, 2 wide (control 2, invalid 4)
+      int  ed_is_word(int cp)   letters, digits, '_', non-ASCII letters
+      keys: a typed non-ASCII character is the key U(code point); ed_bind(U(0x3bb), fn)
+    JSON  (parse and write touch no editor state: usable inside ed_thread work)
+      EdJson *ed_json_parse(const char *s, int n, char *err, int errsz)   NULL on error
+      void ed_json_free(EdJson *root)       frees the whole tree
+      EdJson *ed_json_get(obj, key)  ed_json_at(arr_or_obj, i)  ed_json_path(j, "a.b.0.c")
+      int ed_json_type(j)  ed_json_len(j)  const char *ed_json_key(obj, i)
+      const char *ed_json_str(j, def)  long ed_json_int(j, def)  double ed_json_num(j, def)  int ed_json_bool(j, def)
+      EdJw *ed_jw_new(void)   ed_jw_obj  ed_jw_arr  ed_jw_end  ed_jw_key(w, k)
+      ed_jw_str  ed_jw_int  ed_jw_num  ed_jw_bool  ed_jw_null  ed_jw_raw  ed_jw_kstr(w, k, s)  ed_jw_kint(w, k, n)
+      char *ed_jw_done(EdJw *w)             malloc'd JSON, NULL if the calls were wrong
+      limits: nesting 64, input 16 MB; invalid UTF-8 and lone surrogates become U+FFFD
+    strings / paths
+      EdSb *ed_sb_new()  ed_sb_put(sb, p, n)  ed_sb_s(sb, s)  ed_sb_fmt(sb, fmt, ...)
+      const char *ed_sb_str(sb)  int ed_sb_len(sb)  ed_sb_free(sb)
+      int ed_path_expand(in, out, n)   "~" -> $HOME          int ed_path_abs(in, out, n)
+      int ed_path_rel(path, base, out, n)   int ed_path_same(a, b)
+      int ed_uri_from_path(path, out, n)    int ed_path_from_uri(uri, out, n)
+    threads and safe saving  (see the comment in emc.h)
+      int ed_thread(work, arg, done)      work on one of 4 worker threads, done on the editor thread
+      int ed_job(buf_id, work, arg, done) same for a buffer's work; done(arg, ok) ok = 0 if it was killed
+      int ed_buf_id(name)   EdSnap *ed_snapshot(name)   ed_snap_free(s)     a copy of the text for a worker
+      int ed_write_file(path, data, n, err, errsz)    atomic: temp file, fsync, rename; old file safe on failure
+      int ed_buf_clean(name, modcount)   ed_buf_stamp(name)   int ed_buf_disk_changed(name)
+      const char *ed_state_dir(void)      where recovery files go     int ed_safe(void)   safe mode?
+    child processes  (the core reads the pipe, reaps, enforces limits: see emc.h)
+      EdProc *ed_proc_start(const char *const argv[], const EdProcOpts *o)
+      int ed_proc_write(p, buf, n)  ed_proc_close_stdin(p)  ed_proc_stop(p)  ed_proc_stop_all()
+      options: stdin_pipe, merge_stderr, cwd, max_output (8 MB), timeout_ms, on_data, on_exit, user
+      the child gets its own process group; stop = SIGTERM to the group, SIGKILL after 1 s
     limits (array sizes, NUL included; use these, not magic numbers)
       int ed_get_max_buffer_length_name(void)   buffer name
       int ed_get_max_filename_length(void)      what ed_file() can hold

@@ -3,7 +3,7 @@
 void ed_gen_files(const char *text, void (*add)(const char *))
 {
     char dir[512], real[1024], path[2048], out[1100];
-    const char *sl = strrchr(text, '/'), *base, *h;
+    const char *sl = strrchr(text, '/'), *base;
     size_t dl = sl ? (size_t)(sl - text) + 1 : 0, bl;
     DIR *d;
     struct dirent *e;
@@ -15,13 +15,8 @@ void ed_gen_files(const char *text, void (*add)(const char *))
     bl = strlen(base);
     memcpy(dir, text, dl);
     dir[dl] = 0;
-    if (dl >= 2 && dir[0] == '~' && dir[1] == '/') {
-        h = getenv("HOME");
-        if (!h) return;
-        snprintf(real, sizeof real, "%s/%s", h, dir + 2);
-    } else {
-        snprintf(real, sizeof real, "%s", dl ? dir : ".");
-    }
+    if (dl) { if (!ed_path_expand(dir, real, (int)sizeof real)) return; }
+    else strcpy(real, ".");
     d = opendir(real);
     if (!d) return;
     while ((e = readdir(d)) != NULL) {

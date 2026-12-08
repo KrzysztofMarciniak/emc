@@ -25,7 +25,7 @@ int ed_prompt_c(const char *p, char *buf, int size,
             setmsg("quit");
             return 0;
         } else if (c == 127 || c == C('h')) {
-            if (n > 0) buf[--n] = 0;
+            if (n > 0) { n = u8_prev(buf, n); buf[n] = 0; }
         } else if (c == C('u')) {
             n = 0;
             buf[0] = 0;
@@ -33,9 +33,14 @@ int ed_prompt_c(const char *p, char *buf, int size,
             while (n > 0 && buf[n - 1] == ' ') n--;
             while (n > 0 && buf[n - 1] != ' ' && buf[n - 1] != '/') n--;
             buf[n] = 0;
-        } else if (((c >= 32 && c < 127) || (c >= 128 && c < 256)) && n < size - 1) {
-            buf[n++] = (char)c;
-            buf[n] = 0;
+        } else if (IS_SELFINS(c)) {
+            char e[4];
+            int l = c < 128 ? (e[0] = (char)c, 1) : u8_enc(c - U(0), e);
+            if (l && n + l < size) {
+                memcpy(buf + n, e, (size_t)l);
+                n += l;
+                buf[n] = 0;
+            }
         }
     }
 }

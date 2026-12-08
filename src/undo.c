@@ -54,7 +54,7 @@ void undo_begin(int selfinsert)
         undo_grp++;
         run = 1;
         ubuf = curbuf;
-        ucy = cy; ucx = cx;
+        ucy = CB->cy; ucx = CB->cx;
     }
     prev_self = selfinsert;
 }
@@ -149,14 +149,14 @@ void undo_saved(int clean)
 
 static void del_at(int y, int x, int n)
 {
-    cy = y; cx = x;
+    CB->cy = y; CB->cx = x;
     while (n-- > 0) del_char();
 }
 
 static void ins_at(int y, int x, const char *s, int n)
 {
     char *t = sdup(s, n);
-    cy = y; cx = x;
+    CB->cy = y; CB->cx = x;
     ed_insert(t);
     free(t);
 }
@@ -167,7 +167,7 @@ int undo_run(int redo)
     Undo *u;
     UStack *from, *to;
     URec r;
-    int g, ny = cy, nx = cx;
+    int g, ny = CB->cy, nx = CB->cx;
 
     if (curbuf < 0) return 0;
     u = ucur();
@@ -178,7 +178,7 @@ int undo_run(int redo)
     undo_off++;
     while (from->n && from->r[from->n - 1].grp == g) {
         r = from->r[from->n - 1];
-        if (r.y < 0 || r.y >= nrows || r.x < 0 || r.x > rows[r.y].n) {
+        if (r.y < 0 || r.y >= CB->nrows || r.x < 0 || r.x > CB->rows[r.y].n) {
             undo_off--;
             undo_reset();                       /* text changed behind our back */
             setmsg("undo: buffer changed outside undo, history dropped");
@@ -192,10 +192,10 @@ int undo_run(int redo)
         st_push(to, &r);
     }
     undo_off--;
-    cy = ny; cx = nx;
-    clamp_pos(&cy, &cx);
-    dirty = (u->u.n != u->saved);
-    modcount++;
+    CB->cy = ny; CB->cx = nx;
+    clamp_pos(&CB->cy, &CB->cx);
+    CB->dirty = (u->u.n != u->saved);
+    CB->modcount++;
     need_redraw = 1;
     prev_self = 0;
     setmsg(redo ? "redo" : "undo");

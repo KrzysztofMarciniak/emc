@@ -5,7 +5,7 @@ void ed_win_only(void)
     int i;
     win_init();
     zoomwin = -1;
-    wins[curwin].cx = cx; wins[curwin].cy = cy;
+    wins[curwin].cx = CB->cx; wins[curwin].cy = CB->cy;
     wins[curwin].roff = roff; wins[curwin].coff = coff;
     node_free(root);
     root = node_new(NULL, curwin);

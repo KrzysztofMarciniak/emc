@@ -28,9 +28,9 @@ int ed_win_close(void)
         Win *W = &wins[curwin];
         buf_save();
         if (W->buf != curbuf) { prevbuf = curbuf; buf_load(W->buf); }
-        cy = W->cy; cx = W->cx; roff = W->roff; coff = W->coff;
-        if (cy >= nrows) cy = nrows - 1;
-        if (cx > rows[cy].n) cx = rows[cy].n;
+        CB->cy = W->cy; CB->cx = W->cx; roff = W->roff; coff = W->coff;
+        if (CB->cy >= CB->nrows) CB->cy = CB->nrows - 1;
+        if (CB->cx > CB->rows[CB->cy].n) CB->cx = CB->rows[CB->cy].n;
     }
     need_redraw = 1;
     return 1;

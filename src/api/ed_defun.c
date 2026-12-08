@@ -3,11 +3,13 @@
 void ed_defun(const char *name, void (*fn)(void))
 {
     int i;
-    for (i = 0; i < ncmds; i++)
-        if (!strcmp(cmds[i].name, name)) { cmds[i].fn = fn; return; }
-    if (ncmds < MAXCMD) {
-        strncpy(cmds[ncmds].name, name, sizeof cmds[0].name - 1);
-        cmds[ncmds].fn = fn;
-        ncmds++;
+    Cmd *c;
+    VEC_FIND(i, ncmds, !strcmp(cmds[i].name, name));
+    if (i == ncmds) {
+        c = VEC_ADD(cmds, ncmds, capcmds);
+        memset(c, 0, sizeof *c);
+        strncpy(c->name, name, sizeof c->name - 1);
     }
+    cmds[i].fn = fn;
+    cmds[i].owner = cur_owner;
 }

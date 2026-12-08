@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
@@ -33,7 +34,7 @@
 
 typedef struct { char *s; int n; } Row;
 typedef struct { char *b; int n, cap; } Buf;
-typedef struct { int key; void (*fn)(void); } Bind;
+typedef struct { int key; void (*fn)(void); int owner; } Bind;
 typedef struct { int key, base; } Prefix;
 /* undo record: text s (n bytes) was inserted (ins=1) or deleted (ins=0)
  * at line y, byte x. ey/ex = end of the inserted text (for merging).
@@ -44,46 +45,68 @@ typedef struct { UStack u, re; int saved; long bytes; } Undo;
 typedef struct {
     char name[64], fname[256];
     Row *rows;
-    int nrows, cx, cy, roff, coff, dirty, modcount, ctext_w;
+    int nrows, cx, cy, roff, coff, dirty, modcount, ctext_w, wrap;
     Undo *undo;
+    int id;                             /* never reused, so a worker can tell a killed buffer */
+    int stamped;                        /* file stamp below is valid */
+    long fmtime, fsize, fino;           /* the file as last read or written */
+    int rec_mod, rec_pending, rec_exists;   /* autosave: modcount last written, job running, file there */
+    int last_mod;                       /* modcount last seen by the autosave timer */
+    long last_change, rec_time;         /* ms (monotonic) */
 } Buffer;
-typedef struct { char name[48]; void (*fn)(void); } Cmd;
+typedef struct { char name[48]; void (*fn)(void); int owner; } Cmd;
 typedef struct { int buf, tag, y, x0, x1; char sgr[16]; } Span;
 typedef struct { int buf, tag, y, x; char *text; char sgr[16]; } Virt;
-typedef struct { int fd; void (*fn)(int); } Watch;
+typedef struct { int fd; void (*fn)(int); int owner; } Watch;
+typedef struct { void (*fn)(void); int owner; } Idle;
+/* a terminal attached to the daemon. every client sees the same session */
+typedef struct { int fd, rows, cols; } Client;
 typedef struct Node Node;
 struct Node { Node *a, *b, *par; int vert, win, y, x, h, w; };
 typedef struct { int used, buf, cx, cy, roff, coff; Node *node; } Win;
-typedef struct { unsigned char ch; short sp; } Cell;
-typedef struct { char buf[64]; int key; void (*fn)(void); } BBind;
+/* screen cell: w = 1 normal, 2 = left half of a wide char, 0 = right half
+ * (draws nothing). cp2 = one combining mark drawn after cp. */
+typedef struct { unsigned cp, cp2; short sp; unsigned char w; } Cell;
+typedef struct { char buf[64]; int key; void (*fn)(void); int owner; } BBind;
 
 #define MAXBUF 64
-#define MAXCMD 512
+#define MAXCLI 16
 #define MAXCAND 256
 #define MAXSPAN 4096
 #define MAXWIN 16
-#define MAXBB 64
 #define MAXVIRT 4096
 #define MAXSEL 32
 #define VIRTSP 100                      /* cell.sp <= -VIRTSP: virt index -sp-VIRTSP */
 #define MAXPATH 4096
 #define SELKEY 3000                     /* shifted arrows: SELKEY + plain key */
 
+/* growable arrays. the array pointer, its count and its capacity are three
+ * variables; VEC_ADD makes room and returns the new slot, VEC_FIND leaves i
+ * == n when nothing matches:
+ *     VEC_FIND(i, nbinds, binds[i].key == key);
+ *     if (i == nbinds) VEC_ADD(binds, nbinds, capbinds)->key = key; */
+void *vec_grow(void *p, int *cap, int need, size_t size);
+#define VEC_ADD(a, n, cap) \
+    ((void)((n) >= (cap) && ((a) = vec_grow((a), &(cap), (n) + 1, sizeof *(a)), 1)), &(a)[(n)++])
+#define VEC_FIND(i, n, cond) for ((i) = 0; (i) < (n) && !(cond); (i)++)
+
 /* ---------- state (defined in state.c) ----------
- * rows/nrows/cx/cy/roff/coff/dirty/modcount/fname are the working copy of
- * the current buffer (see bufs.c). */
-extern Row *rows;
-extern int nrows, cx, cy, roff, coff, sr, sc;
-extern int dirty, prompting, curkey, prevkey, targc;
-extern char fname[256], msg[512], curfile[512];
+ * the current buffer is CB: its text, cursor (the point), modified flag and
+ * file name live only in the Buffer. roff/coff are the scroll position of the
+ * current window; they follow a buffer switch (see bufs.c). */
+#define CB (bufs[curbuf])
+extern int roff, coff, sr, sc;
+extern int prompting, curkey, prevkey, targc, safe_mode;
+extern char msg[512], curfile[512];
 extern char **targv;
 extern Buf scr;
-extern Bind binds[256];
-extern Prefix prefixes[8];
-extern int nbinds, nprefixes;
+extern Bind *binds;
+extern Prefix *prefixes;
+extern int nbinds, nprefixes, capbinds, capprefixes;
 extern Buffer *bufs[MAXBUF];
 extern int nbufs, curbuf, prevbuf;
-extern Cmd cmds[MAXCMD];
+extern Cmd *cmds;
+extern int capcmds;
 extern int ncmds;
 extern struct termios orig;
 extern int raw_flag;
@@ -92,16 +115,17 @@ extern char cand[MAXCAND][256];
 extern int ncand;
 extern const char *ctext;
 extern Span *spans;
-extern int nspans, capspans, modcount, need_redraw;
-extern Watch watches[8];
-extern void (*idles[8])(void);
-extern int nwatch, nidle;
+extern int nspans, capspans, need_redraw;
+extern Watch *watches;
+extern Idle *idles;
+extern int nwatch, nidle, capwatch, capidle;
 extern Win wins[MAXWIN];
 extern Node *root;
 extern int nwins, curwin, curth;
 extern Cell *grid;
 extern int gcap;
-extern BBind bbinds[MAXBB];
+extern BBind *bbinds;
+extern int capbb;
 extern int nbb;
 extern int markbuf, mky, mkx, shiftmark;
 extern int center_cursor, zoomwin;
@@ -110,9 +134,12 @@ extern int nvirts, capvirts;
 extern char selnames[MAXSEL][64];
 extern int nsel;
 extern int undo_off, undo_grp;
-/* terminal fds: 0/1 standalone, the client socket in daemon mode, -1 when
- * no client is attached */
-extern int tin, tout, daemon_mode, listen_fd, client_fd;
+/* terminal fds. standalone: tin 0, tout 1. daemon: any number of attached
+ * clients (clients[]), all sharing the one session: tin is the client the
+ * last key came from (-1 when none), output goes to every client */
+extern int tin, tout, daemon_mode, listen_fd;
+extern Client clients[MAXCLI];
+extern int nclients, clear_all;
 
 /* ---------- internal functions ---------- */
 void raw_off(void);
@@ -124,6 +151,7 @@ void bs(Buf *a, const char *s);
 void bc(Buf *a, int c);
 void setmsg(const char *s);
 char *read_all(const char *path);
+int read_file(const char *path, Buf *out, int drop_cr);
 void clamp_pos(int *y, int *x);
 void order_pos(int *y0, int *x0, int *y1, int *x1);
 void raw_on(void);
@@ -134,9 +162,14 @@ int read_key(void);
 void row_insert(int at, const char *s, int n);
 void row_free(int at);
 void insert_char(int c);
+void insert_bytes(const char *s, int n);
+void insert_cp(int cp);
+int del_cp(void);
 void insert_nl(void);
 void del_char(void);
 void buf_save(void);
+int buf_push(int i);
+void buf_pop(int old);
 void buf_load(int i);
 int buf_find(const char *name);
 int buf_new(const char *name);
@@ -154,6 +187,65 @@ void complete(char *buf, int size,
 int run_src(const char *src, const char *entry, const char *file);
 int run_file(const char *path);
 
+/* utf8.c: text is raw bytes; these treat it as UTF-8 and never fail.
+ * an invalid byte is a character of length 1 (cp -1), kept as is. */
+#define IS_SELFINS(k) (((k) >= 32 && (k) < 127) || ((k) >= U(0x80) && (k) <= U(0x10FFFF)))
+int u8_dec(const char *s, const char *e, int *cp);
+int u8_enc(int cp, char *out);
+int u8_clen(const char *s, int n);              /* length of the char at s (0 if n <= 0) */
+int u8_snap(const char *s, int n, int x);       /* start of the char containing byte x */
+int u8_snap_up(const char *s, int n, int x);    /* end of the char containing byte x */
+int u8_prev(const char *s, int x);              /* start of the char ending at x */
+int u8_width(int cp);                           /* 0, 1, 2 cells; 4 for an invalid byte */
+int u8_cellw(const char *s, int n, int j, int col, int *len, int *cp);
+int u8_col(const char *s, int n, int x);        /* display column of byte x */
+int u8_isword(int cp);
+int u8_valid(const char *s, int n);
+int u8_trunc(const char *s, int cols, int *used);  /* bytes of s that fit in cols cells */
+
+/* pool.c: worker threads. work() runs off the editor thread and must not touch
+ * editor state; done/done2 run on the editor thread. done2 gets ok = 0 when
+ * the buffer buf_id was killed meanwhile (buf_id 0: no buffer involved). */
+int pool_submit(void (*work)(void *), void *arg, void (*done)(void *),
+                void (*done2)(void *, int), int buf_id);
+int buf_by_id(int id);                          /* index or -1 */
+
+/* atomic.c: write a file so a crash, a full disk or a kill never leaves it
+ * half written. safe on any thread. 0 = ok, -1 = failed (err filled in) */
+int write_atomic(const char *path, const char *data, size_t n, int newmode, char *err, int errsz);
+void file_stamp(Buffer *b);                     /* remember the file's mtime/size/inode */
+int file_changed(Buffer *b);                    /* 1 if the file on disk is not what was stamped */
+
+/* recover.c: autosave of modified buffers and a last-gasp dump on a crash */
+void recover_init(void);
+void crash_handlers(void);                      /* fatal signals: dump, restore tty, die (term.c) */
+void recover_tick(void);
+void recover_forget(Buffer *b);
+void recover_emergency(void);
+const char *recover_dir(void);
+long mono_ms(void);
+
+/* guard.c: all calls into script code. 0 = ran, -1 = crashed / hung / script disabled.
+ * owner = the script that registered the callback (0 = the core). */
+extern int cur_owner;                           /* script whose code is running */
+int owner_register(const char *path);           /* one id per script file */
+int guard_v(int owner, void (*fn)(void));
+int guard_i(int owner, void (*fn)(int), int n);
+int guard_p(int owner, void (*fn)(void *), void *a);
+int guard_pi(int owner, void (*fn)(void *, int), void *a, int n);
+int guard_data(int owner, void (*fn)(EdProc *, const char *, int), EdProc *p, const char *b, int n);
+int guard_exit(int owner, void (*fn)(EdProc *, int), EdProc *p, int st);
+int guard_gen(int owner, void (*gen)(const char *, void (*)(const char *)), const char *text, void (*add)(const char *));
+int guard_active(void);
+void guard_jump(int sig);                       /* from a signal handler: back to the guard */
+void guard_beat(void);                          /* the event loop is alive */
+void buffers_repair(void);                      /* clamp cursors, fix rows after a crash */
+void proc_stop_owner(int owner);
+
+/* proc.c */
+void proc_tick(void);
+int proc_active(void);                          /* 1 while a child runs */
+
 /* undo.c */
 void undo_rec(int ins, int y, int x, const char *s, int n);
 void undo_begin(int selfinsert);
@@ -167,7 +259,10 @@ int wr_all(int fd, const char *b, int n);
 int sock_connect(void);
 int daemon_start(void);
 void srv_accept(void);
-void detach_client(void);
+void detach_client(void);                       /* the client tin refers to */
+void detach_fd(int fd);
+void client_resize(int fd, int rows, int cols);
+int bcast(const char *b, int n);                /* to every client; slow ones are dropped */
 void daemon_exit(void);
 int client_main(int fd, int nf, char **files);
 

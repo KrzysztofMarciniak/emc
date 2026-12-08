@@ -43,6 +43,16 @@ static void setmark(void)
     ed_msg("mark set");
 }
 
+/* C-x h: mark at the end, cursor at the start, so C-w / M-w take everything */
+static void mark_all(void)
+{
+    int last = ed_lines() - 1;
+    ed_goto(last, (int)strlen(ed_line(last)));
+    ed_mark_set();
+    ed_goto(0, 0);
+    ed_msg("mark set: whole buffer");
+}
+
 static void region(int cut)
 {
     int y1 = ed_mark_y(), x1 = ed_mark_x(), y2 = ed_y(), x2 = ed_x(), y, t, total = 0, from, to, l, n = 0;
@@ -91,10 +101,12 @@ void init(void)
     ed_bind(C('w'), cut_region);
     ed_bind(M('w'), copy_region);
     ed_bind(C('g'), cancel);
+    ed_bind(CX('h'), mark_all);
     ed_defun("kill-line", kill_line);
     ed_defun("yank", yank);
     ed_defun("set-mark", setmark);
     ed_defun("kill-region", cut_region);
     ed_defun("copy-region", copy_region);
     ed_defun("keyboard-quit", cancel);
+    ed_defun("mark-whole-buffer", mark_all);
 }

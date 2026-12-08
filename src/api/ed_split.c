@@ -12,7 +12,7 @@ int ed_split(int vertical)
     for (k = 0; k < MAXWIN && wins[k].used; k++)
         ;
     if (k == MAXWIN) { setmsg("too many windows"); return 0; }
-    wins[curwin].cx = cx; wins[curwin].cy = cy;
+    wins[curwin].cx = CB->cx; wins[curwin].cy = CB->cy;
     wins[curwin].roff = roff; wins[curwin].coff = coff; wins[curwin].buf = curbuf;
     wins[k] = wins[curwin];
     na = node_new(n, curwin);

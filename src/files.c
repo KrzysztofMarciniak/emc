@@ -46,5 +46,5 @@ void dir_fill(const char *dir)
     undo_off--;
     undo_reset();
     ed_goto(0, 0);
-    dirty = 0;
+    CB->dirty = 0;
 }

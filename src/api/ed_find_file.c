@@ -5,23 +5,19 @@
 int ed_find_file(const char *in)
 {
     char full[512], name[64], real[4096], tmp[4096];
-    const char *f = in, *base, *h, *bf;
+    const char *f = in, *base, *bf;
     struct stat st;
-    FILE *fp;
     Buf b;
-    int c, i, n;
+    int i, n;
 
-    if (in[0] == '~' && (in[1] == '/' || !in[1]) && (h = getenv("HOME")) != NULL) {
-        snprintf(full, sizeof full, "%s%s", h, in + 1);
-        f = full;
-    }
+    if (ed_path_expand(in, full, (int)sizeof full)) f = full;
     if (stat(f, &st) == 0 && S_ISDIR(st.st_mode)) {
         if (!realpath(f, real)) { setmsg("cannot open directory"); return 0; }
         n = (int)strlen(real);
         if (n > 1) { real[n++] = '/'; real[n] = 0; }
-        if (n >= (int)sizeof fname) { setmsg("path too long"); return 0; }
+        if (n >= (int)sizeof CB->fname) { setmsg("path too long"); return 0; }
         for (i = 0; i < nbufs; i++) {
-            bf = (i == curbuf) ? fname : bufs[i]->fname;
+            bf = bufs[i]->fname;
             if (!strcmp(bf, real)) break;
         }
         if (i < nbufs) {
@@ -41,7 +37,7 @@ int ed_find_file(const char *in)
         return 1;
     }
     for (i = 0; i < nbufs; i++) {
-        bf = (i == curbuf) ? fname : bufs[i]->fname;
+        bf = bufs[i]->fname;
         if (bf[0] && same_file(bf, f)) { ed_buf_switch(bufs[i]->name); return 1; }
     }
     base = strrchr(f, '/');
@@ -50,12 +46,8 @@ int ed_find_file(const char *in)
     for (i = 2; buf_find(name) >= 0; i++) snprintf(name, sizeof name, "%.50s<%d>", base, i);
     if (!ed_buf_switch(name)) return 0;
     ed_setfile(f);
-    fp = fopen(f, "rb");
-    if (!fp) { setmsg("(new file)"); return 0; }
     b.b = NULL; b.n = 0; b.cap = 0;
-    while ((c = fgetc(fp)) != EOF)
-        if (c != '\r') bc(&b, c);
-    fclose(fp);
+    if (!read_file(f, &b, 1)) { setmsg("(new file)"); return 0; }
     if (b.n && b.b[b.n - 1] == '\n') b.n--;
     bc(&b, 0);
     undo_off++;
@@ -63,7 +55,8 @@ int ed_find_file(const char *in)
     undo_off--;
     free(b.b);
     ed_goto(0, 0);
-    dirty = 0;
+    CB->dirty = 0;
     undo_reset();
+    file_stamp(CB);
     return 1;
 }

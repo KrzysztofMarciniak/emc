@@ -1,11 +1,41 @@
 /* term.c - raw terminal, event pump, key decoding. */
 #include "core.h"
 
-static void on_sig(int s)
+/* a fatal signal: save every modified buffer, give the terminal back, die.
+ * runs on an alternate stack so a stack overflow can be handled too. */
+static void on_fatal(int s)
 {
-    (void)s;
+    if (guard_active() && s != SIGTERM && s != SIGHUP) guard_jump(s);   /* a script crashed: back to its guard */
+    signal(s, SIG_DFL);
+    recover_emergency();
     raw_off();
-    _exit(1);
+    if (s == SIGTERM || s == SIGHUP) _exit(128 + s);
+    raise(s);                           /* default action: core dump, right exit status */
+}
+
+/* the watchdog found script code stuck: break out of it, if it is script code */
+static void on_alarm(int s)
+{
+    if (guard_active()) guard_jump(s);
+}
+
+void crash_handlers(void)
+{
+    static char stk[64 * 1024];
+    struct sigaction sa;
+    stack_t ss;
+    int i;
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTERM, SIGHUP };
+
+    ss.ss_sp = stk; ss.ss_size = sizeof stk; ss.ss_flags = 0;
+    sigaltstack(&ss, NULL);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_fatal;
+    sa.sa_flags = SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    for (i = 0; i < (int)(sizeof sigs / sizeof sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL);
 }
 
 void raw_on(void)
@@ -23,9 +53,6 @@ void raw_on(void)
     write(1, "\x1b[?1049h", 8);
     raw_flag = 1;
     atexit(raw_off);
-    signal(SIGSEGV, on_sig);
-    signal(SIGTERM, on_sig);
-    signal(SIGHUP, on_sig);
 }
 
 int rdt(void)
@@ -46,32 +73,51 @@ int rdt(void)
 
 /* one event round: waits <=100ms on stdin + watched fds. returns a key,
  * or -1 after servicing watchers / idle hooks (never while prompting). */
+/* children need the loop to wake up for writes, timeouts and reaping */
+static int nproc_wait(void) { return proc_active(); }
+
 int pump(void)
 {
-    struct pollfd p[10];
-    int fds[8], i, k, n, c, nw = nwatch;
+    static struct pollfd *p;            /* one per client, the listen socket, one per watch */
+    static int *fds, pcap;
+    int src[MAXCLI], i, k, n, c, nw = nwatch, ns = 0;
 
-    p[0].fd = tin; p[0].events = POLLIN; p[0].revents = 0;   /* -1: ignored */
-    p[nw + 1].fd = listen_fd; p[nw + 1].events = POLLIN; p[nw + 1].revents = 0;
+    guard_beat();
+
+    if (pcap < MAXCLI + nw + 1) {
+        pcap = MAXCLI + nw + 16;
+        p = (struct pollfd *)xrealloc(p, sizeof *p * (size_t)pcap);
+        fds = (int *)xrealloc(fds, sizeof *fds * (size_t)pcap);
+    }
+
+    if (daemon_mode) {                  /* every attached client is an input */
+        for (i = 0; i < nclients; i++) src[ns++] = clients[i].fd;
+    } else if (tin >= 0) src[ns++] = tin;
+    for (i = 0; i < ns; i++) { p[i].fd = src[i]; p[i].events = POLLIN; p[i].revents = 0; }
+    p[ns].fd = listen_fd; p[ns].events = POLLIN; p[ns].revents = 0;      /* -1: ignored */
     for (i = 0; i < nw; i++) {
         fds[i] = watches[i].fd;
-        p[i + 1].fd = fds[i]; p[i + 1].events = POLLIN; p[i + 1].revents = 0;
+        p[ns + 1 + i].fd = fds[i]; p[ns + 1 + i].events = POLLIN; p[ns + 1 + i].revents = 0;
     }
-    n = poll(p, (nfds_t)(nw + 2), 100);
-    if (n > 0 && listen_fd >= 0 && (p[nw + 1].revents & POLLIN)) srv_accept();
+    n = poll(p, (nfds_t)(ns + 1 + nw), nproc_wait() ? 20 : 100);
+    if (n > 0 && listen_fd >= 0 && (p[ns].revents & POLLIN)) srv_accept();
     if (!prompting && n > 0) {
         for (i = 0; i < nw; i++) {
-            if (!(p[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            if (!(p[ns + 1 + i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             for (k = 0; k < nwatch; k++)
-                if (watches[k].fd == fds[i]) { undo_begin(0); watches[k].fn(fds[i]); break; }
+                if (watches[k].fd == fds[i]) { undo_begin(0); guard_i(watches[k].owner, watches[k].fn, fds[i]); break; }
         }
     }
-    if (n > 0 && tin >= 0 && (p[0].revents & (POLLIN | POLLHUP))) {
+    for (i = 0; n > 0 && i < ns; i++) {
+        if (!(p[i].revents & (POLLIN | POLLHUP))) continue;
+        tin = src[i];                   /* keys of one sequence come from this client */
         c = rdt();
         if (c >= 0) return c;
     }
+    proc_tick();
+    recover_tick();
     if (!prompting && n == 0)
-        for (i = 0; i < nidle; i++) { undo_begin(0); idles[i](); }
+        for (i = 0; i < nidle; i++) { undo_begin(0); guard_v(idles[i].owner, idles[i].fn); }
     if (!prompting && need_redraw) refresh();
     return -1;
 }
@@ -84,10 +130,33 @@ int rd(void)
     return c;
 }
 
+/* a typed non-ASCII character arrives as 2-4 bytes; the key is U(code point).
+ * a broken or incomplete sequence is dropped, never inserted half way. */
+static int utf8_key(int c)
+{
+    char b[4];
+    int need, i, d, cp;
+
+    if (c < 0xC2 || c > 0xF4) { setmsg("invalid UTF-8 input dropped"); return read_key(); }
+    need = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    b[0] = (char)c;
+    for (i = 1; i < need; i++) {
+        d = rdt();
+        if (d < 0) break;
+        b[i] = (char)d;
+    }
+    if (i < need || u8_dec(b, b + need, &cp) != need || cp < 0) {
+        setmsg("invalid UTF-8 input dropped");
+        return read_key();
+    }
+    return U(cp);
+}
+
 /* arrows/home/end/del/pgup/pgdn are mapped to their emacs keys */
 int read_key(void)
 {
     int c = rd(), d, e, f;
+    if (c >= 0x80) return utf8_key(c);
     if (c != 27) return c;
     d = rdt();
     if (d < 0) return 27;
@@ -99,7 +168,7 @@ int read_key(void)
                 int rr = 0, cc = 0;
                 while ((d = rdt()) >= '0' && d <= '9') rr = rr * 10 + d - '0';
                 while ((d = rdt()) >= '0' && d <= '9') cc = cc * 10 + d - '0';
-                if (rr > 3 && cc > 0) { sr = rr; sc = cc; }
+                if (rr > 3 && cc > 0 && daemon_mode) client_resize(tin, rr, cc);
                 need_redraw = 1;
                 refresh();
                 return read_key();

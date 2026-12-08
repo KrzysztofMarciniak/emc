@@ -4,11 +4,14 @@
 void ed_bind_buf(const char *buf, int key, void (*fn)(void))
 {
     int i;
-    for (i = 0; i < nbb; i++)
-        if (bbinds[i].key == key && !strcmp(bbinds[i].buf, buf)) { bbinds[i].fn = fn; return; }
-    if (nbb >= MAXBB) return;
-    strncpy(bbinds[nbb].buf, buf, sizeof bbinds[0].buf - 1);
-    bbinds[nbb].key = key;
-    bbinds[nbb].fn = fn;
-    nbb++;
+    BBind *b;
+    VEC_FIND(i, nbb, bbinds[i].key == key && !strcmp(bbinds[i].buf, buf));
+    if (i == nbb) {
+        b = VEC_ADD(bbinds, nbb, capbb);
+        memset(b, 0, sizeof *b);
+        strncpy(b->buf, buf, sizeof b->buf - 1);
+        b->key = key;
+    }
+    bbinds[i].fn = fn;
+    bbinds[i].owner = cur_owner;
 }

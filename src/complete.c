@@ -26,7 +26,7 @@ void complete(char *buf, int size,
     ctext = text;
     ncand = 0;
     hint[0] = 0;
-    gen(text, cand_add);
+    guard_gen(cur_owner, gen, text, cand_add);
     if (!ncand) { snprintf(hint, sizeof hint, "[no match]"); return; }
     l = (int)strlen(cand[0]);
     for (i = 1; i < ncand; i++) {
@@ -35,6 +35,7 @@ void complete(char *buf, int size,
         l = j;
     }
     if (l >= size) l = size - 1;
+    l = u8_snap(cand[0], (int)strlen(cand[0]), l);
     if (l > (int)strlen(buf)) { memcpy(buf, cand[0], (size_t)l); buf[l] = 0; }
     if (ncand == 1) { snprintf(hint, sizeof hint, "[sole completion]"); return; }
     sl = strrchr(text, '/');

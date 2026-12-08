@@ -1,42 +1,50 @@
 /* movement.c - cursor movement */
 #include "emc.h"
 #include <string.h>
-#include <ctype.h>
 
-static int goal;
+static int goal;                /* wanted display column for up/down */
 
 static int len(int y) { return (int)strlen(ed_line(y)); }
 
 static int at_start(void) { return ed_y() == 0 && ed_x() == 0; }
 static int at_end(void) { return ed_y() == ed_lines() - 1 && ed_x() == len(ed_y()); }
-static int w_after(void) { return isalnum((unsigned char)ed_line(ed_y())[ed_x()]); }
-static int w_before(void) { return ed_x() > 0 && isalnum((unsigned char)ed_line(ed_y())[ed_x() - 1]); }
+static int w_after(void) { return ed_is_word(ed_char_at(ed_y(), ed_x())); }
+static int w_before(void) { return ed_x() > 0 && ed_is_word(ed_char_at(ed_y(), ed_char_prev(ed_y(), ed_x()))); }
 
 static void left(void)
 {
-    if (ed_x() > 0) ed_goto(ed_y(), ed_x() - 1);
+    if (ed_x() > 0) ed_goto(ed_y(), ed_char_prev(ed_y(), ed_x()));
     else if (ed_y() > 0) ed_goto(ed_y() - 1, len(ed_y() - 1));
 }
 
 static void right(void)
 {
-    if (ed_x() < len(ed_y())) ed_goto(ed_y(), ed_x() + 1);
+    if (ed_x() < len(ed_y())) ed_goto(ed_y(), ed_char_next(ed_y(), ed_x()));
     else if (ed_y() < ed_lines() - 1) ed_goto(ed_y() + 1, 0);
 }
 
 static void track_goal(void)
 {
-    if (ed_prevkey() != C('n') && ed_prevkey() != C('p')) goal = ed_x();
+    if (ed_prevkey() != C('n') && ed_prevkey() != C('p')) goal = ed_col(ed_y(), ed_x());
 }
 
-static void down(void) { track_goal(); ed_goto(ed_y() + 1, goal); }
-static void up(void) { track_goal(); ed_goto(ed_y() - 1, goal); }
+/* move n lines, keeping the display column */
+static void vmove(int n)
+{
+    int y = ed_y() + n;
+    if (y < 0) y = 0;
+    if (y > ed_lines() - 1) y = ed_lines() - 1;
+    ed_goto(y, ed_x_at_col(y, goal));
+}
+
+static void down(void) { track_goal(); vmove(1); }
+static void up(void) { track_goal(); vmove(-1); }
 static void bol(void) { ed_goto(ed_y(), 0); }
 static void eol(void) { ed_goto(ed_y(), len(ed_y())); }
 static void top(void) { ed_goto(0, 0); }
 static void bottom(void) { ed_goto(ed_lines() - 1, len(ed_lines() - 1)); }
-static void pgdn(void) { ed_goto(ed_y() + ed_rows() - 1, ed_x()); }
-static void pgup(void) { ed_goto(ed_y() - ed_rows() + 1, ed_x()); }
+static void pgdn(void) { track_goal(); vmove(ed_rows() - 1); }
+static void pgup(void) { track_goal(); vmove(-(ed_rows() - 1)); }
 
 static void fword(void)
 {

@@ -9,6 +9,8 @@ void init(void)
     ed_load("movement.c");
     ed_load("edit.c");
     ed_load("kill.c");
+    ed_load("info.c");
+    ed_load("recover.c");
     ed_load("undo.c");
     ed_load("search.c");
     ed_load("buffer.c");
@@ -16,6 +18,10 @@ void init(void)
     ed_load("view.c");
     ed_load("file.c");
     ed_load("eval.c");
+    if (ed_safe()) { /* no shell, no language server, no LLM, no filetypes, no home screen */
+        ed_msg("safe mode: core scripts only (see *startup-log* for load errors)");
+        return;
+    }
     ed_load("shell.c");
     ed_load("lsp.c");
     ed_load("llm.c");   /* after lsp.c: its TAB hands over to lsp-tab */

@@ -11,6 +11,7 @@ int ed_buf_kill(const char *name)
         buf_load(t);
     }
     b = bufs[i];
+    recover_forget(b);
     for (j = 0; j < b->nrows; j++) free(b->rows[j].s);
     free(b->rows);
     undo_free(b);
