@@ -130,6 +130,7 @@ static const Item items[] = {
     { "Add tags",               "C-c g",     "ft-tag", NULL },
     { "Search tags",            "C-c s",     "ft-tags", NULL },
     { "Seed Selenographia",     "",          "ft-example", NULL },
+    { "Import Man Pages",     "",          "ft-import-man-pages", NULL },
 
     { NULL, "LLM (OpenRouter)", NULL, NULL },
     { "Ask LLM",                "C-c q",     "llm-ask", NULL },
