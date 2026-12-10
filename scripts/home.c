@@ -250,16 +250,15 @@ void init(void)
     snprintf(cur, sizeof cur, "%s", ed_buf_cur());
 
     srand((unsigned int)time(NULL));
-
-    ed_buf_switch("*scratch*");
-    ed_insert(
-        "/* *scratch*: not tied to a file.\n"
-        "   M-: eval a C snippet   C-x C-e eval current line */\n"
-    );
+ed_buf_set(
+    "*scratch*",
+    "/* *scratch*: not tied to a file.\n"
+    "   M-: eval a C snippet   C-x C-e eval current line */\n"
+);
     ed_set_modified(0);
 
     ed_buf_switch(HOME);
-
+    ed_clear();
     ed_insert(
 "\n"
 "             _           _   _          _\n"
