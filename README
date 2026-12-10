@@ -1,4 +1,16 @@
-emc - tiny emacs-like terminal editor. core in C89, every command is a
+             _           _   _          _
+            /\ \        /\_\/\_\ _    /\ \
+           /  \ \      / / / / //\_\ /  \ \
+          / /\ \ \    /\ \/ \ \/ / // /\ \ \
+         / / /\ \_\  /  \____\__/ // / /\ \ \
+        / /_/_ \/_/ / /\/________// / /  \ \_\
+       / /____/\   / / /\/_// / // / /    \/_/
+      / /\____\/  / / /    / / // / /
+     / / /______ / / /    / / // / /________
+    / / /_______\\/_/    / / // / /_________\
+    \/__________/        \/_/ \/____________/
+
+emacs-like terminal editor. core in C89, every command is a
 C script JIT-compiled at startup with libtcc.
 
 BUILD (make)
