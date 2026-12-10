@@ -44,7 +44,8 @@ static void save_done(void* a, int buffer_alive) {
                 if (ed_buf_clean(s->name, s->modcount))
                         snprintf(m, sizeof m, "saved %s", s->path);
                 else
-                        snprintf(m, sizeof m, "saved %s (changed since)", s->path);
+                        snprintf(m, sizeof m, "saved %s (changed since)",
+                                 s->path);
                 ed_msg(m);
         }
         free(s->data);
@@ -71,12 +72,12 @@ static void save(void) {
         }
         snap = ed_snapshot(name);
         if (!snap) return;
-        s = (Save*)calloc(1, sizeof *s);
+        s       = (Save*)calloc(1, sizeof *s);
         s->data = (char*)malloc((size_t)snap->n + 2);
         memcpy(s->data, snap->text, (size_t)snap->n);
         s->data[snap->n] = '\n'; /* files end with a newline */
-        s->len = snap->n + 1;
-        s->modcount = snap->modcount;
+        s->len           = snap->n + 1;
+        s->modcount      = snap->modcount;
         snprintf(s->name, sizeof s->name, "%s", name);
         snprintf(s->path, sizeof s->path, "%s", ed_file());
         ed_snap_free(snap);

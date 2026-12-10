@@ -1,3 +1,3 @@
 #include "core.h"
 
-void ed_msg(const char *s) { setmsg(s); }
+void ed_msg(const char* s) { setmsg(s); }

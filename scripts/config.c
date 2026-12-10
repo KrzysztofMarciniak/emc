@@ -9,7 +9,8 @@
 #include "emc.h"
 
 static void restart(void) {
-        ed_config_restart(0); /* the core leaves the result on the message line */
+        ed_config_restart(
+            0); /* the core leaves the result on the message line */
 }
 
 static void restart_safe(void) { ed_config_restart(1); }
