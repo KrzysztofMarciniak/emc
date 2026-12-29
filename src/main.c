@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
                                 refresh();
                                 k      = prefixes[i].base + read_key();
                                 msg[0] = 0;
-                                break;
+                                /* no break: a later prefix may chain */
                         }
                 }
                 if (k == 28 && daemon_mode) {

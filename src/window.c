@@ -33,6 +33,8 @@ void layout(Node* n, int y, int x, int h, int w) {
                 layout(n->b, y + h1, x, h - h1, w);
         } else {
                 w1 = (w - 1) / 2;
+                if (n->a->fix) w1 = n->a->fix < w1 ? n->a->fix : w1;
+                if (n->b->fix && n->b->fix < w1) w1 = w - 1 - n->b->fix;
                 layout(n->a, y, x, h, w1);
                 layout(n->b, y, x + w1 + 1, h, w - w1 - 1);
         }
@@ -78,4 +80,37 @@ void node_free(Node* n) {
         node_free(n->a);
         node_free(n->b);
         free(n);
+}
+
+int side_win(void) {
+        int i;
+        for (i = 0; root && i < MAXWIN; i++)
+                if (wins[i].used && wins[i].node->fix) return i;
+        return -1;
+}
+
+int main_win(void) {
+        int o[MAXWIN], c = 0, i;
+        if (!root) return -1;
+        leaves(root, o, &c);
+        for (i = 0; i < c; i++)
+                if (!wins[o[i]].node->fix) return o[i];
+        return -1;
+}
+
+void win_load(int w) {
+        Win* W = &wins[w];
+        curwin = w;
+        buf_save();
+        if (W->buf != curbuf) {
+                prevbuf = curbuf;
+                buf_load(W->buf);
+        }
+        CB->cy = W->cy;
+        CB->cx = W->cx;
+        roff   = W->roff;
+        coff   = W->coff;
+        if (CB->cy >= CB->nrows) CB->cy = CB->nrows - 1;
+        if (CB->cx > CB->rows[CB->cy].n) CB->cx = CB->rows[CB->cy].n;
+        need_redraw = 1;
 }

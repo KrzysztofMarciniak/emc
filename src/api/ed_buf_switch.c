@@ -7,6 +7,10 @@ int ed_buf_switch(const char* name) {
                 return 0;
         }
         if (i == curbuf) return 1;
+        if (root && wins[curwin].node->fix) { /* never replace the panel */
+                win_activate(main_win());
+                if (i == curbuf) return 1;
+        }
         buf_save();
         prevbuf = curbuf;
         buf_load(i);

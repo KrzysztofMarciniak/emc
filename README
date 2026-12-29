@@ -108,7 +108,12 @@ KEYS
     M-x shell, C-c s   shell in the *shell* buffer. RET runs the last line,
              TAB completes files, C-c C-c interrupts. plain pipe, no curses apps
     M-!      run one shell command (output in message line or a window)
-    LSP (clangd, starts by itself on .c/.h/.cpp files, see scripts/lsp.c):
+    PROJECT (scripts/project.c)
+      C-x p p open   C-x p f add file   C-x p t tree on/off   C-x p s swap side
+      C-x p k close  in the tree: RET open/fold, g refresh
+      tree side in ~/.emc.c: ed_call("project-tree-right");  (default left)
+    LSP (clangd for .c/.h/.cpp, gopls for .go, starts by itself; scripts/lsp.c):
+      EMC_GOPLS="gopls ..." sets the Go server command
       M-. definition   M-, back   M-? references   M-/ complete at point
       TAB completes after a name, '.', '->' or '::' (once clangd is up),
           anywhere else it inserts a tab; several matches extend to the
@@ -184,6 +189,7 @@ SCRIPTS
     file.c        open/save/quit, opens argv[1]
     eval.c        M-x, M-:, C-x C-e, C-x C-l
     home.c        *homepage* menu (M-x homepage) and *scratch* contents
+    project.c     project root and file tree (C-x p)
     view.c        zoom (C-x z), center-cursor (C-x c), center-text (C-x t), wrap (C-x w)
     info.c        what-cursor-position (C-x =), json-format (M-x)
     llm.c         OpenRouter chat + inline completion (see LLM)

@@ -7,6 +7,10 @@ int ed_split(int vertical) {
         zoomwin = -1;
         layout(root, 0, 0, sr - 1, sc); /* sizes may be stale between redraws */
         n = wins[curwin].node;
+        if (n->fix) {
+                setmsg("cannot split the side panel");
+                return 0;
+        }
         if (vertical ? n->w < 21 : n->h < 6) {
                 setmsg("window too small");
                 return 0;

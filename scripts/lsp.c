@@ -1,4 +1,4 @@
-/* lsp.c - LSP client for clangd.
+/* lsp.c - LSP client for clangd (C/C++) and gopls (Go).
  *
  *   M-.      go to definition        M-,      jump back
  *   M-?      find references         M-/      complete at point
@@ -16,6 +16,7 @@
  * for.
  *
  * clangd starts by itself when a C/C++ file is current (EMC_LSP=0 disables).
+ * gopls starts for .go files; EMC_GOPLS overrides its command.
  * EMC_CLANGD overrides the command, e.g. "clangd --background-index".
  * formatting follows the .clang-format of the project; emc never creates one.
  * EMC_AUTOFORMAT=1 formats a C buffer after 2 seconds without typing (off
@@ -112,8 +113,16 @@ static int is_clike(const char* p) {
         return 0;
 }
 
+static int is_go(const char* p) {
+        const char* e = strrchr(p, '.');
+        return e && !strcmp(e, ".go");
+}
+
+static int is_code(const char* p) { return is_clike(p) || is_go(p); }
+
 static const char* lang_of(const char* p) {
         const char* e = strrchr(p, '.');
+        if (is_go(p)) return "go";
         return (e && (!strcmp(e, ".c") || !strcmp(e, ".h"))) ? "c" : "cpp";
 }
 
@@ -127,7 +136,7 @@ static int cur_path(char* out, int size) {
 /* ---------- state ---------- */
 
 typedef struct {
-        int id, kind, y, x, mod;
+        int id, kind, y, x, mod, server;
         char* path;
 } Pend;
 
@@ -138,6 +147,7 @@ typedef struct {
 
 typedef struct {
         char* path;
+        char* text; /* as last sent to the server */
         int version, mod, ndiag;
         Diag* diag;
         int hsent, hmod, hy;
@@ -148,13 +158,28 @@ typedef struct {
         int y, x;
 } Jump;
 
-static EdProc* srv; /* clangd, NULL when not running */
-static int srv_gen; /* bumps when the server is dropped: its late callbacks are
-                       ignored */
-static int ready, tried, nextid                     = 1;
+/* one server per language. cs selects the one the code below works with */
+typedef struct {
+        EdProc* proc;
+        int gen; /* bumps when the server is dropped: its late callbacks are
+                    ignored */
+        int up, started, u16, inn, incap;
+        char* inb;
+} Srv;
+
+static Srv servers[2]; /* 0 = clangd, 1 = gopls */
+static int cs;
+#define srv (servers[cs].proc)
+#define srv_gen (servers[cs].gen)
+#define ready (servers[cs].up)
+#define tried (servers[cs].started)
+#define inb (servers[cs].inb)
+#define inn (servers[cs].inn)
+#define incap (servers[cs].incap)
+#define SRVNAME (cs ? "gopls" : "clangd")
+
+static int nextid = 1;
 static int autoformat_on, autoformat_init, hints_on = 1, nhints;
-static char* inb;
-static int inn, incap;
 static Pend pend[NPEND];
 static Doc docs[NDOCS];
 static int ndocs, diag_gen, hl_gen = -1, hl_doc = -2;
@@ -166,6 +191,68 @@ static Jump jstack[NJUMP];
 static int njs;
 
 static void server_gone(const char* why);
+
+static void pick(const char* path) { cs = is_go(path); }
+
+static void pick_cur(void) {
+        const char* f = ed_file();
+        if (is_code(f)) pick(f);
+}
+
+/* ---------- columns ----------
+ * emc counts bytes. a server that does not accept utf-8 positions (gopls may
+ * not) counts UTF-16 units; these convert. */
+
+static int units(const char* l, int bytes) { /* byte column -> server's */
+        int i, n = 0;
+        if (!servers[cs].u16) return bytes;
+        for (i = 0; i < bytes && l[i]; i++) {
+                unsigned char c = (unsigned char)l[i];
+                if ((c & 0xC0) != 0x80) n += c >= 0xF0 ? 2 : 1;
+        }
+        return n;
+}
+
+static int bytes_of(const char* l, int u) { /* server's column -> byte */
+        int i = 0, n = 0;
+        if (!servers[cs].u16) return u;
+        while (l[i] && n < u) {
+                n += (unsigned char)l[i] >= 0xF0 ? 2 : 1;
+                for (i++; ((unsigned char)l[i] & 0xC0) == 0x80; i++);
+        }
+        return i;
+}
+
+/* column u of line y in the text the server has for path (else the file) */
+static int col_in(const char* path, int y, int u) {
+        char line[4096];
+        const char* p = NULL;
+        int i, n;
+        FILE* f;
+        if (!servers[cs].u16) return u;
+        for (i = 0; i < ndocs; i++)
+                if (!strcmp(docs[i].path, path)) p = docs[i].text;
+        if (p) {
+                while (y > 0 && p) {
+                        p = strchr(p, '\n');
+                        if (p) p++;
+                        y--;
+                }
+                if (!p) return u;
+                n = (int)strcspn(p, "\n");
+                if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+                memcpy(line, p, (size_t)n);
+                line[n] = 0;
+        } else {
+                if (!(f = fopen(path, "r"))) return u;
+                line[0] = 0;
+                for (i = 0; i <= y; i++)
+                        if (!fgets(line, sizeof line, f)) line[0] = 0;
+                fclose(f);
+                line[strcspn(line, "\n")] = 0;
+        }
+        return bytes_of(line, u);
+}
 
 /* ---------- sending ---------- */
 
@@ -207,6 +294,7 @@ static int request(const char* method, const char* params, int kind) {
         if (i == NPEND) i = 0;
         free(pend[i].path);
         pend[i].id   = id;
+        pend[i].server = cs;
         pend[i].kind = kind;
         pend[i].y    = ed_y();
         pend[i].x    = ed_x();
@@ -252,7 +340,7 @@ static EdJw* pos_begin(void) {
         ed_jw_key(w, "position");
         ed_jw_obj(w);
         ed_jw_kint(w, "line", ed_y());
-        ed_jw_kint(w, "character", ed_x());
+        ed_jw_kint(w, "character", units(ed_line(ed_y()), ed_x()));
         ed_jw_end(w);
         return w;
 }
@@ -282,7 +370,9 @@ static void sync_doc(void) {
         int i;
         EdJw* w;
 
-        if (!ready || !cur_path(path, sizeof path) || !is_clike(path)) return;
+        if (!cur_path(path, sizeof path) || !is_code(path)) return;
+        pick(path);
+        if (!ready) return;
         i = find_doc(path);
         if (i >= 0 && docs[i].mod == ed_modcount()) return;
         if (i < 0) {
@@ -323,15 +413,20 @@ static void sync_doc(void) {
         }
         free(params);
         free(uri);
-        free(text);
+        free(docs[i].text);
+        docs[i].text = text;
 }
 
 static void close_doc(int i) {
-        char* p = params_end(doc_begin(docs[i].path));
+        char* p  = params_end(doc_begin(docs[i].path));
+        int keep = cs;
+        pick(docs[i].path);
         notify("textDocument/didClose", p);
+        cs = keep;
         free(p);
         free(docs[i].path);
         free(docs[i].diag);
+        free(docs[i].text);
         memmove(&docs[i], &docs[i + 1], sizeof(Doc) * (size_t)(ndocs - i - 1));
         ndocs--;
         hl_doc = -2;
@@ -385,6 +480,8 @@ static void on_diag(J* params) {
                 g->x0  = jint(jget(jget(r, "start"), "character"), 0);
                 g->y1  = jint(jget(jget(r, "end"), "line"), g->y0);
                 g->x1  = jint(jget(jget(r, "end"), "character"), g->x0);
+                g->x0  = col_in(path, g->y0, g->x0);
+                g->x1  = col_in(path, g->y1, g->x1);
                 g->sev = jint(jget(d, "severity"), 1);
                 snprintf(g->msg, sizeof g->msg, "%s",
                          jstrv(jget(d, "message")));
@@ -534,9 +631,19 @@ static void visit(void) {
  * with cury/curx (a position in the buffer being edited) the cursor is
  * carried along and put back, so formatting never makes it jump. */
 static int apply_edits(const char* path, J* edits, int* cury, int* curx) {
-        int n = jlen(edits), i, j, t, *ix;
+        int n = jlen(edits), i, j, t, *ix, *col = NULL;
         if (!n) return 0;
         if (path) ed_find_file(path);
+        for (i = 0; i < n; i++) {
+                J* r = jget(jat(edits, i), "range");
+                for (j = 0; j < 2; j++) {
+                        J* q = jget(r, j ? "end" : "start");
+                        int y = jint(jget(q, "line"), 0);
+                        int u = jint(jget(q, "character"), 0);
+                        col = realloc(col, sizeof(int) * (size_t)(2 * n));
+                        col[2 * i + j] = bytes_of(ed_line(y), u);
+                }
+        }
         ix = malloc(sizeof(int) * (size_t)n);
         for (i = 0; i < n; i++) ix[i] = i;
         for (i = 1; i < n; i++) {
@@ -557,9 +664,9 @@ static int apply_edits(const char* path, J* edits, int* cury, int* curx) {
         for (i = 0; i < n; i++) {
                 J *e = jat(edits, ix[i]), *r = jget(e, "range");
                 int sy         = jint(jget(jget(r, "start"), "line"), 0),
-                    sx         = jint(jget(jget(r, "start"), "character"), 0);
+                    sx         = col[2 * ix[i]];
                 int ey         = jint(jget(jget(r, "end"), "line"), 0),
-                    ex         = jint(jget(jget(r, "end"), "character"), 0);
+                    ex         = col[2 * ix[i] + 1];
                 const char* nt = jstrv(jget(e, "newText"));
                 if (cury) {
                         int nl = 0, last = 0, k;
@@ -589,6 +696,7 @@ static int apply_edits(const char* path, J* edits, int* cury, int* curx) {
                 ed_replace(sy, sx, ey, ex, nt);
         }
         free(ix);
+        free(col);
         if (cury) ed_goto(*cury, *curx);
         return n;
 }
@@ -775,6 +883,8 @@ static void on_completion(J* res, Pend* p) {
                         m->x0 = jint(jget(jget(r, "start"), "character"), 0);
                         m->y1 = jint(jget(jget(r, "end"), "line"), 0);
                         m->x1 = jint(jget(jget(r, "end"), "character"), 0);
+                        m->x0 = bytes_of(ed_line(m->y0), m->x0);
+                        m->x1 = bytes_of(ed_line(m->y1), m->x1);
                 }
                 m->ins = xdup(txt);
                 nitems++;
@@ -981,7 +1091,10 @@ static void apply_hints(J* res) {
                 y   = jint(jget(pos, "line"), -1);
                 hint_text(jget(h, "label"), t, sizeof t);
                 if (y < 0 || !t[0]) continue;
-                ed_virt_add(HTAG, y, jint(jget(pos, "character"), 0), t, "2;3");
+                ed_virt_add(HTAG, y,
+                            bytes_of(ed_line(y),
+                                     jint(jget(pos, "character"), 0)),
+                            t, "2;3");
                 nhints++;
         }
 }
@@ -1012,8 +1125,14 @@ static void on_response(Pend* p, J* res, J* err) {
         switch (p->kind) {
                 case K_INIT:
                         ready = 1;
+                        servers[cs].u16 = strcmp(
+                            jstrv(jget(jget(res, "capabilities"),
+                                       "positionEncoding")),
+                            "utf-8") &&
+                            strcmp(jstrv(jget(res, "offsetEncoding")), "utf-8");
                         notify("initialized", "{}");
-                        ed_msg("lsp: clangd ready");
+                        snprintf(m, sizeof m, "lsp: %s ready", SRVNAME);
+                        ed_msg(m);
                         break;
                 case K_DEF:
                         if (ed_json_type(res) == ED_JARR) res = jat(res, 0);
@@ -1023,7 +1142,7 @@ static void on_response(Pend* p, J* res, J* err) {
                                 break;
                         }
                         push_jump();
-                        goto_loc(path, y, x);
+                        goto_loc(path, y, col_in(path, y, x));
                         break;
                 case K_HOVER:
                         on_hover(res, 0);
@@ -1042,6 +1161,7 @@ static void on_response(Pend* p, J* res, J* err) {
                                 if (!loc_of(jat(res, i), path, sizeof path, &y,
                                             &x))
                                         continue;
+                                x = col_in(path, y, x);
                                 rel_path(path, rel, sizeof rel);
                                 src_line(path, y, src, sizeof src);
                                 snprintf(m, sizeof m, "%s:%d:%d: %s\n", rel,
@@ -1126,7 +1246,20 @@ static void dispatch(char* body) {
                 else
                         ed_jw_int(w, ed_json_int(id, 0));
                 ed_jw_key(w, "result");
-                ed_jw_null(w);
+                if (!strcmp(jstrv(method), "workspace/configuration")) {
+                        ed_jw_arr(w);
+                        num = jlen(jget(jget(m, "params"), "items"));
+                        for (i = 0; i < num; i++) {
+                                if (cs)
+                                        ed_jw_raw(w, "{\"hints\":{"
+                                                     "\"parameterNames\":true}}");
+                                else
+                                        ed_jw_null(w);
+                        }
+                        ed_jw_end(w);
+                } else {
+                        ed_jw_null(w);
+                }
                 ed_jw_end(w);
                 reply = ed_jw_done(w);
                 send_raw(reply);
@@ -1184,8 +1317,9 @@ static void parse_frames(void) {
 
 /* clangd's output, as the core reads it from the pipe */
 static void srv_data(EdProc* p, const char* b, int n) {
-        if ((int)(long)ed_proc_user(p) != srv_gen)
-                return; /* a server we already dropped */
+        int tag = (int)(long)ed_proc_user(p);
+        cs      = tag & 1;
+        if (tag >> 1 != srv_gen) return; /* a server we already dropped */
         if (inn + n + 1 > incap) {
                 incap = (inn + n + 1) * 2;
                 inb   = realloc(inb, (size_t)incap);
@@ -1198,15 +1332,23 @@ static void srv_data(EdProc* p, const char* b, int n) {
 
 /* ---------- process ---------- */
 
-static void reset_docs(void) {
-        int i;
+static void reset_docs(void) { /* those of the current server */
+        int i, k = 0;
         for (i = 0; i < ndocs; i++) {
+                if (is_go(docs[i].path) != cs) {
+                        docs[k++] = docs[i];
+                        continue;
+                }
                 free(docs[i].path);
                 free(docs[i].diag);
+                free(docs[i].text);
         }
-        ndocs = 0;
-        for (i = 0; i < NPEND; i++) free(pend[i].path);
-        memset(pend, 0, sizeof pend);
+        ndocs = k;
+        for (i = 0; i < NPEND; i++)
+                if (pend[i].server == cs) {
+                        free(pend[i].path);
+                        memset(&pend[i], 0, sizeof pend[i]);
+                }
         hl_doc = -2;
         diag_gen++;
 }
@@ -1227,15 +1369,20 @@ static void server_gone(const char* why) {
         ed_virt_clear(HTAG);
         if (why)
                 ed_msg(why);
+        else if (was_ready)
+                ed_msg("lsp: server exited");
         else
-                ed_msg(was_ready ? "lsp: server exited"
-                                 : "lsp: clangd failed to start (install it or "
-                                   "set EMC_CLANGD)");
+                ed_msg(cs ? "lsp: gopls failed to start (install it or set "
+                            "EMC_GOPLS)"
+                          : "lsp: clangd failed to start (install it or set "
+                            "EMC_CLANGD)");
 }
 
 static void srv_exit(EdProc* p, int status) {
+        int tag = (int)(long)ed_proc_user(p);
         (void)status;
-        if ((int)(long)ed_proc_user(p) != srv_gen)
+        cs = tag & 1;
+        if (tag >> 1 != srv_gen)
                 return; /* we stopped it ourselves */
         srv = NULL;
         server_gone(NULL);
@@ -1244,21 +1391,25 @@ static void srv_exit(EdProc* p, int status) {
 static int server_start(void) {
         int n = 0;
         char cmd[512], *t, *uri, *params, cwd[pmax];
-        const char *argv[24], *e = getenv("EMC_CLANGD");
+        const char *argv[24], *e = getenv(cs ? "EMC_GOPLS" : "EMC_CLANGD");
+        const char* home = getenv("HOME");
+        char gobin[512];
         EdProcOpts o;
         EdJw* w;
 
         if (srv) return 1;
+        snprintf(gobin, sizeof gobin, "%s/go/bin/gopls", home ? home : "");
         snprintf(
             cmd, sizeof cmd, "%s",
-            (e && e[0])
-                ? e
-                : "clangd --header-insertion=never --fallback-style=Google");
+            (e && e[0]) ? e
+            : !cs ? "clangd --header-insertion=never --fallback-style=Google"
+            : !access(gobin, X_OK) ? gobin
+                                   : "gopls");
         for (t = strtok(cmd, " "); t && n < 23; t = strtok(NULL, " "))
                 argv[n++] = t;
         argv[n] = NULL;
         if (!n) {
-                ed_msg("lsp: EMC_CLANGD is empty");
+                ed_msg("lsp: server command is empty");
                 return 0;
         }
         memset(&o, 0, sizeof o);
@@ -1267,16 +1418,27 @@ static int server_start(void) {
         o.max_output = -1; /* a server lives for hours: no output cap */
         o.on_data    = srv_data;
         o.on_exit    = srv_exit;
-        o.user       = (void*)(long)++srv_gen;
+        o.user       = (void*)(long)((++srv_gen << 1) | cs);
         srv          = ed_proc_start(argv, &o);
         if (!srv) {
-                ed_msg(
-                    "lsp: cannot start clangd (install it or set EMC_CLANGD)");
+                ed_msg("lsp: cannot start the language server");
                 return 0;
         }
         tried = 1;
 
         if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
+        if (cs && !getenv("EMC_PROJECT") && cur_path(gobin, sizeof gobin)) {
+                /* no project: the nearest go.mod above the file is the root */
+                char probe[600], *sl;
+                while ((sl = strrchr(gobin, '/')) && sl != gobin) {
+                        *sl = 0;
+                        snprintf(probe, sizeof probe, "%s/go.mod", gobin);
+                        if (!access(probe, F_OK)) {
+                                snprintf(cwd, sizeof cwd, "%s", gobin);
+                                break;
+                        }
+                }
+        }
         uri = uri_of(cwd);
         w   = ed_jw_new();
         ed_jw_obj(w);
@@ -1334,7 +1496,7 @@ static void request_hints(int ci) {
         ed_jw_key(w, "end");
         ed_jw_obj(w);
         ed_jw_kint(w, "line", y1);
-        ed_jw_kint(w, "character", ed_line_len(y1));
+        ed_jw_kint(w, "character", units(ed_line(y1), ed_line_len(y1)));
         ed_jw_end(w);
         ed_jw_end(w);
         p = params_end(w);
@@ -1352,22 +1514,23 @@ static void idle(void) {
         int ci, y, x, k;
         const char* e;
 
-        if (!srv && !tried && cur_path(p, sizeof p) && is_clike(p)) {
+        pick_cur();
+        if (!srv && !tried && cur_path(p, sizeof p) && is_code(p)) {
                 e     = getenv("EMC_LSP");
                 tried = 1;
                 if (!e || strcmp(e, "0")) server_start();
                 return;
         }
-        if (!ready) return;
         if (ed_buf_count() != nbufs_seen) {
                 nbufs_seen = ed_buf_count();
                 prune_docs();
         }
         sync_doc();
+        pick_cur();
         ci = cur_doc();
-        if (ci >= 0) maybe_autoformat();
+        if (ci >= 0 && ready) maybe_autoformat();
         if (ci != hl_doc || hl_gen != diag_gen) rehighlight(ci);
-        if (ci < 0) return;
+        if (ci < 0 || !ready) return;
         request_hints(ci);
         y = ed_y();
         x = ed_x();
@@ -1391,17 +1554,18 @@ static void idle(void) {
 
 static int ensure(void) {
         char p[pmax];
-        if (!cur_path(p, sizeof p) || !is_clike(p)) {
-                ed_msg("lsp: not a C/C++ file buffer");
+        if (!cur_path(p, sizeof p) || !is_code(p)) {
+                ed_msg("lsp: not a C/C++/Go file buffer");
                 return 0;
         }
+        pick(p);
         if (!srv) {
                 if (server_start())
-                        ed_msg("lsp: starting clangd, try again in a moment");
+                        ed_msg("lsp: starting server, try again in a moment");
                 return 0;
         }
         if (!ready) {
-                ed_msg("lsp: clangd is still starting");
+                ed_msg("lsp: server is still starting");
                 return 0;
         }
         sync_doc();
@@ -1452,7 +1616,8 @@ static void lsp_tab(void) {
         char p[pmax];
         int x = ed_x(), c, want;
 
-        if (ready && x > 0 && cur_path(p, sizeof p) && is_clike(p)) {
+        pick_cur();
+        if (ready && x > 0 && cur_path(p, sizeof p) && is_code(p)) {
                 c    = (unsigned char)ln[x - 1];
                 want = is_word(c) || c == '.' ||
                        (c == '>' && x > 1 && ln[x - 2] == '-') ||
@@ -1556,6 +1721,7 @@ static void lsp_next(void) { next_diag(1); }
 static void lsp_prev(void) { next_diag(-1); }
 
 static void lsp_start(void) {
+        pick_cur();
         if (srv) {
                 ed_msg("lsp: already running");
                 return;
@@ -1565,6 +1731,7 @@ static void lsp_start(void) {
 }
 
 static void lsp_stop(void) {
+        pick_cur();
         if (!srv) {
                 ed_msg("lsp: not running");
                 return;
@@ -1574,9 +1741,19 @@ static void lsp_stop(void) {
 }
 
 static void lsp_restart(void) {
+        pick_cur();
         if (srv) server_gone("lsp: restarting");
         tried = 0;
         if (server_start()) ed_msg("lsp: restarting clangd...");
+}
+
+/* drop every server; they start again on demand (the project root moved) */
+static void lsp_reset(void) {
+        for (cs = 0; cs < 2; cs++) {
+                if (srv) server_gone("lsp: restarting");
+                tried = 0;
+        }
+        cs = 0;
 }
 
 static void lsp_hints(void) {
@@ -1591,6 +1768,7 @@ static void lsp_hints(void) {
 static void lsp_status(void) {
         char m[200];
         int ci = cur_doc();
+        pick_cur();
         snprintf(m, sizeof m,
                  "lsp: %s, %d doc(s), %d diag(s), hints=%s/%d, autoformat=%s",
                  ready ? "ready"
@@ -1641,5 +1819,6 @@ void init(void) {
         ed_defun("lsp-restart", lsp_restart);
         ed_defun("lsp-status", lsp_status);
         ed_defun("lsp-hints", lsp_hints);
+        ed_defun("lsp-reset", lsp_reset);
         ed_idle(idle);
 }

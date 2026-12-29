@@ -4,6 +4,8 @@ int ed_buf_kill(const char* name) {
         int i = buf_find(name), t, j;
         Buffer* b;
         if (i < 0 || nbufs < 2) return 0;
+        j = side_win();
+        if (j >= 0 && wins[j].buf == i) ed_side_close();
         if (i == curbuf) {
                 t = (prevbuf >= 0 && prevbuf != i) ? prevbuf : (i == 0 ? 1 : 0);
                 buf_save();

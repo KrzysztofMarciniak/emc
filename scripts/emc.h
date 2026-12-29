@@ -118,6 +118,11 @@ int ed_win_close(void);
 void ed_win_only(void);
 int ed_win_count(void);
 void ed_show(const char* buf); /* show buf in another window */
+/* side panel: a fixed-width full-height column, left (right = 0) or right.
+ * ed_side_set replaces its text and keeps its cursor. */
+int ed_side_open(const char* buf, int right, int width);
+void ed_side_close(void);
+void ed_side_set(const char* text);
 
 /* selection: mark..cursor is highlighted while the mark is set.
  * ed_mark_y() is -1 when there is no mark in the current buffer. */

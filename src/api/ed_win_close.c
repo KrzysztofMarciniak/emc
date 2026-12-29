@@ -9,6 +9,10 @@ int ed_win_close(void) {
                 return 0;
         }
         leaf = wins[curwin].node;
+        if (!leaf->fix && side_win() >= 0 && nwins == 2) {
+                setmsg("only one window");
+                return 0;
+        }
         par  = leaf->par;
         sib  = (par->a == leaf) ? par->b : par->a;
         dead = curwin;
@@ -30,20 +34,7 @@ int ed_win_close(void) {
         nwins--;
         leaves(par, o, &c);
         curwin = o[0];
-        { /* load the new active window (its buffer may differ) */
-                Win* W = &wins[curwin];
-                buf_save();
-                if (W->buf != curbuf) {
-                        prevbuf = curbuf;
-                        buf_load(W->buf);
-                }
-                CB->cy = W->cy;
-                CB->cx = W->cx;
-                roff   = W->roff;
-                coff   = W->coff;
-                if (CB->cy >= CB->nrows) CB->cy = CB->nrows - 1;
-                if (CB->cx > CB->rows[CB->cy].n) CB->cx = CB->rows[CB->cy].n;
-        }
+        win_load(o[0]);
         need_redraw = 1;
         return 1;
 }

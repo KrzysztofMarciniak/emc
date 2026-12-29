@@ -123,6 +123,7 @@ typedef struct Node Node;
 struct Node {
         Node *a, *b, *par;
         int vert, win, y, x, h, w;
+        int fix; /* side panel: fixed width, 0 = normal */
 };
 
 typedef struct {
@@ -257,6 +258,9 @@ void layout(Node* n, int y, int x, int h, int w);
 void leaves(Node* n, int* out, int* cnt);
 void win_activate(int w);
 void node_free(Node* n);
+int side_win(void);  /* window index of the side panel, -1 if none */
+int main_win(void);  /* first window that is not the side panel, -1 if none */
+void win_load(int w); /* make window w current without saving the old one */
 int same_file(const char* a, const char* b);
 void dir_fill(const char* dir);
 void refresh(void);

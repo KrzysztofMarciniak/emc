@@ -1,7 +1,7 @@
 PREFIX  = /usr/local
 BINDIR  = $(PREFIX)/bin
 SHARE   = $(PREFIX)/share/emc
-CFLAGS  = -std=c89 -O2 -Wall
+CFLAGS  = -std=c89 -O2 -Wall -D_POSIX_C_SOURCE=200809L
 LDLIBS  = -ltcc -ldl -lpthread
 VERSION = 0.1
 # dir holding libtcc1.a; autodetected, override: make TCCLIB=/path

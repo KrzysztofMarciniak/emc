@@ -32,5 +32,6 @@ void init(void) {
         ed_load("llm.c"); /* after lsp.c: its TAB hands over to lsp-tab */
         ed_load("ft.c");
         ed_load("ft-man.c");
+        ed_load("project.c");
         ed_load("home.c");
 }
