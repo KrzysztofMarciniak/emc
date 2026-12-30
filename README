@@ -26,16 +26,16 @@ BUILD (manual, no make)
     1. find the dir holding libtcc1.a:
          find / -name libtcc1.a 2>/dev/null
     2. compile (TCC_LIBDIR is optional, see EMC_TCC below):
-         cc -std=c89 -O2 \
+         cc -std=c89 -O2 -D_POSIX_C_SOURCE=200809L \
             -DEMC_DIR='"/usr/local/share/emc"' \
             -DTCC_LIBDIR='"/usr/lib/tcc"' \
-            -Isrc -o emc src/*.c src/api/*.c -ltcc -ldl
+            -Isrc -o emc src/*.c src/api/*.c -ltcc -ldl -lpthread
 
        add -L/path -I/path if libtcc.h / libtcc.so are not in default dirs.
 
     3. install:
          mkdir -p /usr/local/share/emc
-         cp scripts/*.c /usr/local/share/emc/
+         cp scripts/*.c scripts/emc.h /usr/local/share/emc/
          cp emc /usr/local/bin/
     run without installing:
          EMC_DIR=$PWD/scripts ./emc [file]
@@ -105,7 +105,7 @@ KEYS
     C-x 3    split window, side by side (vertical split)
     C-x o    other window        C-x 0  close this window
     C-x 1    keep only this window
-    M-x shell, C-c s   shell in the *shell* buffer. RET runs the last line,
+    M-x shell   shell in the *shell* buffer. RET runs the last line,
              TAB completes files, C-c C-c interrupts. plain pipe, no curses apps
     M-!      run one shell command (output in message line or a window)
     PROJECT (scripts/project.c)
@@ -118,7 +118,7 @@ KEYS
       TAB completes after a name, '.', '->' or '::' (once clangd is up),
           anywhere else it inserts a tab; several matches extend to the
           common prefix and are listed in the message line
-      C-c h hover   C-c H hover window   C-c r rename   C-c f format
+      C-c h hover   C-c H hover window   C-c r rename   M-x lsp-format format
       C-c d diagnostics list   C-c n / C-c p next / previous diagnostic
       M-RET (or RET) on a line of *references* / *diagnostics* visits it
       errors are underlined in red, warnings yellow; the one under the
@@ -131,24 +131,57 @@ KEYS
     M-:      eval a C snippet     C-x C-e  eval current line as C
     C-x C-l  load a script file, runs its init()
 
-FT  (scripts/ft.c, root = $FT_ROOT, default ~/notes)
+FT  (scripts/ft.c + scripts/ft-extra.c, root = $FT_ROOT, default ~/notes)
     unlike org-mode (one big outline file, stars for depth), ft-mode keeps
     one file per heading and uses the directory tree as the outline, so mv,
-    grep, find and git are the tools. use it by keeping notes under
-    $FT_ROOT: C-c w to create a node, C-c t to mark TODO, C-c a to list them.
-    the directory tree is the outline: a leaf is a file, a node with
-    children is a directory whose own text is in its 'index' file.
-    a node = "key: value" lines, blank line, body (title, state, tags).
+    grep, find and git are the tools.
+    a leaf is a file, a node with children is a directory whose own text is
+    in its 'index' file.
+    a node = "key: value" lines, blank line, body. keys: title, state, tags,
+    due, priority, repeat, progress.
     links use file:<target> (root-relative or ./relative; dirs resolve to
     index), highlight on idle (cyan = exists, red = missing), and show the
     resolved path + C-c f hint on cursor hover.
-    C-c o  ft-open                open root          C-c w  ft-new  (a/b/name, a/b/ = dir)
-    C-c t  ft-todo                cycle state        C-c a  ft-agenda (RET visits)
-    C-c m  ft-refile              mv to dir          C-c x  ft-archive (to root/.archive/)
-    C-c f  ft-follow              follow file: link  C-c l  ft-link  (insert, TAB completes)
-    C-c g  ft-tag                 add tags to header  C-c s  ft-tags  (search tags in thread, now with regex support)
-    M-x    ft-example             seed Selenographia example (also auto-seeded on new root)
-    M-x    ft-import-man-pages    imports man pages from linux and libc
+
+    NOTES
+      C-c o  ft-open       open root
+      C-c w  ft-new        new node (a/b/name, a/b/ = dir)
+      C-c T  ft-template   new node from templates/
+      C-c k  ft-capture    one line -> TODO node in inbox/
+      C-c j  ft-journal    open journal/YYYY-MM-DD
+      C-c m  ft-refile     move to another dir
+      C-c x  ft-archive    move to root/.archive/
+    TASKS
+      C-c t  ft-todo       cycle (none) -> TODO -> DONE
+      C-c a  ft-agenda     list by state (default TODO), RET visits
+      C-c u  ft-due        YYYY-MM-DD, today, tomorrow, +N; empty clears
+      C-c i  ft-priority   A, B or C; empty clears
+      C-c e  ft-repeat     daily weekly monthly yearly, or 3d 2w 6m 1y
+      C-c b  ft-check      toggle [ ] / [x], sets progress: done/all
+    FIND AND LINK
+      C-c /  ft-search     full-text search, ignores case, RET jumps
+      C-c s  ft-tags       search tags by regex
+      C-c g  ft-tag        add tags
+      C-c l  ft-link       insert file: link (TAB completes)
+      C-c f  ft-follow     follow file: link
+      C-c B  ft-backlinks  notes linking to this one
+    OTHER
+      M-x ft-example           create the Selenographia example (also seeded
+                               when ft-open or ft-new creates the root)
+      M-x ft-example-extra     create demo notes in demo/ for the new features
+      M-x ft-import-man-pages  import linux and libc man pages
+
+    agenda: groups OVERDUE, TODAY, NEXT 7 DAYS, LATER, NO DATE; inside a
+    group sorted by priority, then date. templates/ is not listed.
+    homepage: shows up to 8 overdue and today's tasks. M-x homepage
+    refreshes it.
+    repeat: C-c t on a repeating TODO keeps it TODO and moves due: to the
+    next date after today.
+    templates: the first C-c T creates meeting, shopping and project.
+    {{title}} and {{date}} are filled in. a templates/journal file, if you
+    add one, is used for new journal notes.
+    edits to the current note (todo, due, priority, repeat, checkbox) are
+    not saved until C-x C-s. agenda, search and backlinks read saved files.
 
 
 ADD A COMMAND ON THE FLY
@@ -188,12 +221,19 @@ SCRIPTS
     buffer.c      C-x b, C-x k, C-x C-b
     file.c        open/save/quit, opens argv[1]
     eval.c        M-x, M-:, C-x C-e, C-x C-l
+    recover.c     recover-files after a crash
+    config.c      restart-config
+    shell.c       *shell* buffer and M-!
+    lsp.c         clangd / gopls (see LSP)
     home.c        *homepage* menu (M-x homepage) and *scratch* contents
     project.c     project root and file tree (C-x p)
     view.c        zoom (C-x z), center-cursor (C-x c), center-text (C-x t), wrap (C-x w)
     info.c        what-cursor-position (C-x =), json-format (M-x)
     llm.c         OpenRouter chat + inline completion (see LLM)
     ft.c          ft-mode: tree of plain files as an outline (see FT)
+    ft-extra.c    dates, agenda, capture, journal, search, templates (see FT)
+    ft-man.c      man page import into FT
+    ft-example-extra.c  feature demo notes (M-x ft-example-extra)
 
     emc.h         the API declarations (installed next to the scripts)
 
@@ -416,7 +456,7 @@ LLM  (scripts/llm.c, OpenRouter via curl)
     in *llm* the answer ends with a fresh "## you" line: write your reply
             under it and press C-c C-c (M-x llm-send)
     C-c c   complete at point; ghost text appears after the cursor
-    C-c l   toggle auto-complete (after ~400ms idle; EMC_LLM_AUTO=1 = on)
+    M-x llm-auto  toggle auto-complete (after ~400ms idle; EMC_LLM_AUTO=1 = on)
     TAB or C-c y accepts the ghost text, any edit or move drops it
     M-x llm-new (reset chat)  llm-model  llm-complete-model  llm-stop
     env EMC_LLM_MODEL, EMC_LLM_COMPLETE_MODEL, EMC_LLM_URL (any
@@ -446,8 +486,8 @@ CLANGD / EDITORS
 NOTES
     - undo is per buffer, 8MB of text; loading a file or replacing a buffer
       (shell output, *references*, ...) starts a fresh history.
-    - no utf-8 column handling, single-slot kill ring.
+    - single-slot kill ring.
     - the editor itself is single-threaded: one poll loop owns all state.
       slow work goes on ed_thread(); see THREADS.
     - script states are never freed (bound functions must stay valid).
-    - a script crash restores the terminal and exits.
+    - a crashing script is interrupted and the editor goes on (see FAILSAFES).

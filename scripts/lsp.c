@@ -293,14 +293,14 @@ static int request(const char* method, const char* params, int kind) {
         for (i = 0; i < NPEND && pend[i].id; i++);
         if (i == NPEND) i = 0;
         free(pend[i].path);
-        pend[i].id   = id;
+        pend[i].id     = id;
         pend[i].server = cs;
-        pend[i].kind = kind;
-        pend[i].y    = ed_y();
-        pend[i].x    = ed_x();
-        pend[i].mod  = ed_modcount();
-        pend[i].path = cur_path(p, sizeof p) ? xdup(p) : NULL;
-        b            = envelope(id, method, params);
+        pend[i].kind   = kind;
+        pend[i].y      = ed_y();
+        pend[i].x      = ed_x();
+        pend[i].mod    = ed_modcount();
+        pend[i].path   = cur_path(p, sizeof p) ? xdup(p) : NULL;
+        b              = envelope(id, method, params);
         send_raw(b);
         free(b);
         return id;
@@ -637,10 +637,10 @@ static int apply_edits(const char* path, J* edits, int* cury, int* curx) {
         for (i = 0; i < n; i++) {
                 J* r = jget(jat(edits, i), "range");
                 for (j = 0; j < 2; j++) {
-                        J* q = jget(r, j ? "end" : "start");
+                        J* q  = jget(r, j ? "end" : "start");
                         int y = jint(jget(q, "line"), 0);
                         int u = jint(jget(q, "character"), 0);
-                        col = realloc(col, sizeof(int) * (size_t)(2 * n));
+                        col   = realloc(col, sizeof(int) * (size_t)(2 * n));
                         col[2 * i + j] = bytes_of(ed_line(y), u);
                 }
         }
@@ -1091,10 +1091,10 @@ static void apply_hints(J* res) {
                 y   = jint(jget(pos, "line"), -1);
                 hint_text(jget(h, "label"), t, sizeof t);
                 if (y < 0 || !t[0]) continue;
-                ed_virt_add(HTAG, y,
-                            bytes_of(ed_line(y),
-                                     jint(jget(pos, "character"), 0)),
-                            t, "2;3");
+                ed_virt_add(
+                    HTAG, y,
+                    bytes_of(ed_line(y), jint(jget(pos, "character"), 0)), t,
+                    "2;3");
                 nhints++;
         }
 }
@@ -1125,10 +1125,10 @@ static void on_response(Pend* p, J* res, J* err) {
         switch (p->kind) {
                 case K_INIT:
                         ready = 1;
-                        servers[cs].u16 = strcmp(
-                            jstrv(jget(jget(res, "capabilities"),
-                                       "positionEncoding")),
-                            "utf-8") &&
+                        servers[cs].u16 =
+                            strcmp(jstrv(jget(jget(res, "capabilities"),
+                                              "positionEncoding")),
+                                   "utf-8") &&
                             strcmp(jstrv(jget(res, "offsetEncoding")), "utf-8");
                         notify("initialized", "{}");
                         snprintf(m, sizeof m, "lsp: %s ready", SRVNAME);
@@ -1251,8 +1251,9 @@ static void dispatch(char* body) {
                         num = jlen(jget(jget(m, "params"), "items"));
                         for (i = 0; i < num; i++) {
                                 if (cs)
-                                        ed_jw_raw(w, "{\"hints\":{"
-                                                     "\"parameterNames\":true}}");
+                                        ed_jw_raw(w,
+                                                  "{\"hints\":{"
+                                                  "\"parameterNames\":true}}");
                                 else
                                         ed_jw_null(w);
                         }
@@ -1382,8 +1383,7 @@ static void srv_exit(EdProc* p, int status) {
         int tag = (int)(long)ed_proc_user(p);
         (void)status;
         cs = tag & 1;
-        if (tag >> 1 != srv_gen)
-                return; /* we stopped it ourselves */
+        if (tag >> 1 != srv_gen) return; /* we stopped it ourselves */
         srv = NULL;
         server_gone(NULL);
 }
@@ -1399,12 +1399,12 @@ static int server_start(void) {
 
         if (srv) return 1;
         snprintf(gobin, sizeof gobin, "%s/go/bin/gopls", home ? home : "");
-        snprintf(
-            cmd, sizeof cmd, "%s",
-            (e && e[0]) ? e
-            : !cs ? "clangd --header-insertion=never --fallback-style=Google"
-            : !access(gobin, X_OK) ? gobin
-                                   : "gopls");
+        snprintf(cmd, sizeof cmd, "%s",
+                 (e && e[0]) ? e
+                 : !cs
+                     ? "clangd --header-insertion=never --fallback-style=Google"
+                 : !access(gobin, X_OK) ? gobin
+                                        : "gopls");
         for (t = strtok(cmd, " "); t && n < 23; t = strtok(NULL, " "))
                 argv[n++] = t;
         argv[n] = NULL;

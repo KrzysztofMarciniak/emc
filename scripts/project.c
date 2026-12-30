@@ -73,10 +73,12 @@ static void walk(const char* rel, int depth, EdSb* out) {
                         free(v[i]);
                         continue;
                 }
-                dir           = v[i][strlen(v[i]) - 1] == '/';
-                ent[nent++]   = v[i];
+                dir         = v[i][strlen(v[i]) - 1] == '/';
+                ent[nent++] = v[i];
                 ed_sb_fmt(out, "\n%*s%s%s", depth * 2, "",
-                          !dir ? "  " : find_open(v[i]) >= 0 ? "- " : "+ ",
+                          !dir                   ? "  "
+                          : find_open(v[i]) >= 0 ? "- "
+                                                 : "+ ",
                           v[i] + strlen(rel));
                 if (dir && find_open(v[i]) >= 0) walk(v[i], depth + 1, out);
         }
@@ -231,9 +233,13 @@ static void set_side(int r) {
         right_side = r;
         if (shown) show();
 }
+
 static void tree_left(void) { set_side(0); }
+
 static void tree_right(void) { set_side(1); }
+
 static void tree_swap(void) { set_side(!right_side); }
+
 static void refresh_tree(void) { draw(1); }
 
 static void idle(void) {
