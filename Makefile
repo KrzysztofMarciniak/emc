@@ -5,7 +5,8 @@ CFLAGS  = -std=c89 -O2 -Wall -D_POSIX_C_SOURCE=200809L
 LDLIBS  = -ltcc -ldl -lpthread
 VERSION = 0.1
 # dir holding libtcc1.a; autodetected, override: make TCCLIB=/path
-TCCLIB  = $(shell d=$$(find /usr/lib /usr/lib64 /usr/local/lib -name libtcc1.a 2>/dev/null | head -n1); [ -n "$$d" ] && dirname "$$d")
+# OpenBSD's tcc package installs it under /usr/local/lib/tcc.
+TCCLIB  = $(shell if [ "$$(uname -s)" = OpenBSD ] && [ -f /usr/local/lib/tcc/libtcc1.a ]; then echo /usr/local/lib/tcc; else d=$$(find /usr/lib /usr/lib64 /usr/local/lib -name libtcc1.a 2>/dev/null | head -n1); [ -n "$$d" ] && dirname "$$d"; fi)
 TCCDEF  = $(if $(TCCLIB),-DTCC_LIBDIR='"$(TCCLIB)"')
 BUILD   = build
 SRCS    = $(wildcard src/*.c) $(wildcard src/api/*.c)
