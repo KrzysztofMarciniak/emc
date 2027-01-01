@@ -5,10 +5,14 @@
  * one session, like tmux: same windows, same cursor, keys from any of them.
  * the screen is as large as the smallest client. C-x C-c detaches only the
  * client that typed it, the daemon keeps running. */
-#include <signal.h>
-#include <sys/wait.h>
-
+#ifdef __OpenBSD__
+/* POSIX.1-2008 hides OpenBSD's SIGWINCH without BSD visibility. */
+#ifndef _BSD_SOURCE
+#define _BSD_SOURCE
+#endif
+#endif
 #include "core.h"
+#include <sys/wait.h>
 
 static char spath[108];
 
