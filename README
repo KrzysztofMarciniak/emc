@@ -22,6 +22,11 @@ BUILD (make)
     binary:  $(PREFIX)/bin/emc
     scripts: $(PREFIX)/share/emc/*.c
 
+    FreeBSD: pkg install gmake tcc
+             bmake -f BSDmakefile
+             use gmake directly when overriding build variables,
+             e.g. gmake PREFIX=/opt install.
+
 BUILD (manual, no make)
     1. find the dir holding libtcc1.a:
          find / -name libtcc1.a 2>/dev/null
