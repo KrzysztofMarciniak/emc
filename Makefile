@@ -2,7 +2,12 @@ PREFIX  = /usr/local
 BINDIR  = $(PREFIX)/bin
 SHARE   = $(PREFIX)/share/emc
 CFLAGS  = -std=c89 -O2 -Wall -D_POSIX_C_SOURCE=200809L
-LDLIBS  = -ltcc -ldl -lpthread
+ifeq ($(shell uname -s),OpenBSD)
+CPPFLAGS += -I/usr/local/include
+LDLIBS   = -L/usr/local/lib -ltcc -lpthread
+else
+LDLIBS   = -ltcc -ldl -lpthread
+endif
 VERSION = 0.1
 # dir holding libtcc1.a; autodetected, override: make TCCLIB=/path
 # OpenBSD's tcc package installs it under /usr/local/lib/tcc.
@@ -18,7 +23,7 @@ emc: $(OBJS)
 
 $(BUILD)/%.o: %.c $(HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Isrc -DEMC_DIR='"$(SHARE)"' $(TCCDEF) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -DEMC_DIR='"$(SHARE)"' $(TCCDEF) -c -o $@ $<
 
 install: emc
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(SHARE)
@@ -45,7 +50,7 @@ check: emc apicheck
 #   make test            needs libtcc (like emc itself)
 #   make test STUB=1     no libtcc: scripts cannot be JIT-compiled, everything else is tested
 TESTSRCS = $(filter-out src/main.c,$(SRCS))
-TESTCC   = $(CC) -std=gnu99 -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc
+TESTCC   = $(CC) $(CPPFLAGS) -std=gnu99 -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc
 ifeq ($(STUB),1)
 TESTCC  += -Itests/stub
 TESTLIB  = tests/stub/tccstub.c -ldl -lpthread
